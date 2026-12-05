@@ -303,11 +303,15 @@ class PlexClient:
         )
         if r.status_code == 401:
             raise PlexError("Plex sign-in expired. Sign in to Plex again.")
-        r.raise_for_status()
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
         if data.get("errors"):
+            # GraphQL validation errors come back as HTTP 400 with the reasons in the body.
             msgs = "; ".join(e.get("message", str(e)) for e in data["errors"])
             raise PlexError(f"Plex reviews API error: {msgs}")
+        r.raise_for_status()
         return data.get("data") or {}
 
     async def my_review(self, plex_metadata_id: str, my_user_id: str | None,
@@ -383,7 +387,8 @@ class PlexClient:
                     data = await self._graphql(q, {"uuid": user_uuid, "first": page_size, "after": after})
                     queries = [q]  # this one works; stop trying the others
                     break
-                except PlexError as e:
+                except (PlexError, httpx.HTTPError) as e:
+                    log.warning("Plex %s scan query rejected (%s); trying the next variant", kind, e)
                     last_err = e
             if data is None:
                 raise last_err or PlexError("Plex reviews scan failed.")

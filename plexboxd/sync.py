@@ -171,7 +171,7 @@ class SyncEngine:
             try:
                 activities = await plex.my_activities(kind, uuid, since=int(since) if since else None)
                 self._status("review_api_status", True, "Working")
-            except PlexError as e:
+            except Exception as e:  # the scan must never block the watch sync
                 self._status("review_api_status", False, f"Scan of your Plex {kind}s failed: {e}")
                 log.warning("Plex %s scan failed: %s", kind, e)
                 continue
