@@ -344,7 +344,7 @@ In the <code>./data</code> folder next to your compose file: settings, sync hist
 
 ## Contributing
 
-Issues and pull requests are welcome. Run the tests with `pip install -r requirements.txt pytest && python -m pytest`. The web-mode client (`plexboxd/letterboxd_web.py`) depends on letterboxd.com's pages and forms, so fixes after a site change are the most useful kind of contribution; please include the Diagnostics output in issues.
+Issues and pull requests are welcome. Run the tests with `pip install -r requirements.txt pytest && python -m pytest`. If the Plex review scan breaks, `sudo docker exec plexboxd python -m scripts.introspect_plex_community` prints what Plex's community API currently accepts. The web-mode client (`plexboxd/letterboxd_web.py`) depends on letterboxd.com's pages and forms, so fixes after a site change are the most useful kind of contribution; please include the Diagnostics output in issues.
 
 ## Disclaimer
 
