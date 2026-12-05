@@ -1,0 +1,69 @@
+"""Print the bits of Plex's community GraphQL schema that Plexboxd needs for a reviews scan.
+
+Run inside the container (it reads your Plex token from the database):
+    sudo docker exec plexboxd python -m scripts.introspect_plex_community
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from plexboxd.db import DB  # noqa: E402
+from plexboxd.plex import PlexClient  # noqa: E402
+
+Q_FIELDS = """{ __schema { queryType { fields { name args { name type { name kind ofType { name kind ofType { name } } } } } } } }"""
+Q_TYPE = """query T($n: String!) { __type(name: $n) { name kind fields { name type { name kind ofType { name kind ofType { name kind ofType { name } } } } } possibleTypes { name } enumValues { name } } }"""
+
+
+def tname(t: dict | None) -> str:
+    if not t:
+        return "?"
+    if t.get("name"):
+        return t["name"]
+    inner = tname(t.get("ofType"))
+    return f"[{inner}]" if t.get("kind") == "LIST" else f"{inner}!"
+
+
+async def main() -> None:
+    db = DB(os.path.join(os.environ.get("DATA_DIR", "/data"), "plexboxd.db"))
+    plex = PlexClient(client_id=db.get("plex_client_id"), token=db.get("plex_token"))
+    try:
+        data = await plex._graphql(Q_FIELDS)
+        print("== Query fields mentioning activity / review / user / profile")
+        for f in data["__schema"]["queryType"]["fields"]:
+            if any(w in f["name"].lower() for w in ("activ", "review", "user", "profile", "rating")):
+                args = ", ".join(f"{a['name']}: {tname(a['type'])}" for a in f["args"])
+                print(f"  {f['name']}({args})")
+        for name in ("ActivityReview", "ActivityData", "ActivityFeed", "ActivityRating", "MetadataItem",
+                     "ActivityType", "ActivityWatchHistory", "Activity"):
+            d = await plex._graphql(Q_TYPE, {"n": name})
+            t = d.get("__type")
+            if not t:
+                continue
+            print(f"\n== {name} ({t['kind']})")
+            for f in t.get("fields") or []:
+                print(f"  {f['name']}: {tname(f['type'])}")
+            if t.get("possibleTypes"):
+                print("  possibleTypes:", ", ".join(p["name"] for p in t["possibleTypes"]))
+            if t.get("enumValues"):
+                print("  values:", ", ".join(v["name"] for v in t["enumValues"]))
+        # Try the obvious listing: your own activity feed, reviews only
+        print("\n== Trial: activityFeed for your user")
+        uid = db.get("plex_user_id")
+        for variables, q in [
+            ({"first": 3, "userID": uid}, "query($first: PaginationInt!, $userID: ID!) { activityFeed(first: $first, userID: $userID, types: [REVIEW, RATING]) { pageInfo { hasNextPage endCursor } nodes { __typename id date ... on ActivityReview { message reviewRating: rating hasSpoilers updatedAt } ... on ActivityRating { rating } metadataItem { id title type year guid } } } }"),
+        ]:
+            try:
+                d = await plex._graphql(q, variables)
+                print(json.dumps(d, indent=1)[:3000])
+            except Exception as e:
+                print("  failed:", e)
+    finally:
+        await plex.close()
+
+
+asyncio.run(main())
