@@ -510,7 +510,13 @@ class LetterboxdWebClient:
         """The film's short LID. Films cached by an older Plexboxd carry the numeric id; re-resolve those."""
         if film.film_id and not str(film.film_id).isdigit():
             return str(film.film_id)
-        fresh = await self.resolve_film(film.tmdb_id, None) if film.tmdb_id else None
+        fresh = None
+        if film.slug:
+            r = await self._request("GET", f"/film/{film.slug}/", check_signed_in=False)
+            if r.status_code < 400:
+                fresh = parse_film_page(r.text, str(r.url))
+        if (not fresh or str(fresh.film_id).isdigit()) and film.tmdb_id:
+            fresh = await self.resolve_film(film.tmdb_id, None)
         if not fresh or str(fresh.film_id).isdigit():
             raise LetterboxdError(f"Couldn't find the Letterboxd id for {film.name or film.slug}; retry later.")
         film.film_id = fresh.film_id

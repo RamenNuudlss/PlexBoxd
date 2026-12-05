@@ -630,7 +630,7 @@ def test_web_client_cookie_signin_solver_and_logging():
     p = site.posts[-1]
     assert p["_method"] == "PATCH" and p["_path"].endswith("/910") and p["review"]["containsSpoilers"] is True
     # a film cached by an older Plexboxd with the numeric id gets re-resolved to its LID
-    old = Film(film_id="2651", slug="fight-club", url="https://letterboxd.com/film/fight-club/", tmdb_id="550")
+    old = Film(film_id="2651", slug="fight-club", url="https://letterboxd.com/film/fight-club/", tmdb_id=None)
     run(lb.create_entry(member_id="ramen", film=old, watched=date(2026, 11, 5), rating10=None, review=None,
                         spoilers=False, rewatch=False))
     assert site.posts[-1]["productionId"] == "2a9q" and old.film_id == "2a9q"
