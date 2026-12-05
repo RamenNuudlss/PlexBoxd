@@ -295,7 +295,8 @@ class SyncEngine:
                 try:
                     await self.lb.update_entry(existing.entry_id, rating10=rating, review=review_text,
                                                spoilers=spoilers, film_id=film.film_id,
-                                               watched=existing.watched_date, rewatch=existing.rewatch)
+                                               watched=existing.watched_date, rewatch=existing.rewatch,
+                                               entry_url=existing.url)
                 except (NotSignedIn, NotConfigured, Blocked):
                     raise
                 except LetterboxdError as e:

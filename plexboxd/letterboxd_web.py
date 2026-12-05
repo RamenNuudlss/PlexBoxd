@@ -166,7 +166,7 @@ def parse_rss(xml_text: str) -> list[DiaryEntry]:
         rewatch = (item.findtext("letterboxd:rewatch", namespaces=RSS_NS) or "").strip().lower() == "yes"
         tmdb = (item.findtext("tmdb:movieId", namespaces=RSS_NS) or "").strip() or None
         entries.append(DiaryEntry(entry_id=gm.group(1) if gm else None, film_id=None, watched_date=d,
-                                  rewatch=rewatch, tmdb_id=tmdb))
+                                  rewatch=rewatch, tmdb_id=tmdb, url=(item.findtext("link") or "").strip() or None))
     return entries
 
 
@@ -187,6 +187,26 @@ def build_log_entry(*, lid: str, watched: date, rating10: int | None, review: st
     if review:
         body["review"] = {"text": review, "containsSpoilers": bool(spoilers)}
     return body
+
+
+def build_log_entry_update(*, watched: date, rating10: int | None, review: str | None, spoilers: bool,
+                           rewatch: bool) -> dict:
+    """Body for PATCH /api/v0/production-log-entry/<entry lid>: same as creation, minus productionId."""
+    body = build_log_entry(lid="", watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+                           rewatch=rewatch)
+    body.pop("productionId", None)
+    body["privacyPolicy"] = None
+    return body
+
+
+def entry_lid_from_page(html: str, film_lid: str | None = None) -> str | None:
+    """A diary entry's short id (boxd.it/<lid>) from its own page; the film's own short link is skipped."""
+    for m in re.finditer(r'boxd\.it/([A-Za-z0-9]+)', html or ""):
+        lid = m.group(1)
+        if film_lid and lid == film_lid:
+            continue
+        return lid
+    return None
 
 
 def build_diary_form(*, film_id: str, watched: date, rating10: int | None, review: str | None,
@@ -537,6 +557,7 @@ class LetterboxdWebClient:
                                                spoilers=spoilers, rewatch=rewatch),
                                referer=film.url or f"{BASE}/")
         entry_id = _entry_id_from(data)
+        log.info("Log entry created; answer keys=%s id=%s", list(data)[:12], entry_id)
         if entry_id:
             return entry_id
         try:
@@ -545,16 +566,35 @@ class LetterboxdWebClient:
             log.warning("Logged %s but couldn't look up the new entry id: %s", film.name, e)
             return None
 
+    async def entry_lid(self, entry_id: str, entry_url: str | None, film_lid: str | None = None) -> str:
+        """The short id the edit API wants. Entries we created already carry it; ones found in the RSS feed
+        carry the numeric id, so their page is read for the boxd.it short link."""
+        if entry_id and not str(entry_id).isdigit():
+            return str(entry_id)
+        if not entry_url:
+            # Look the entry up in the RSS feed to find its page.
+            entry_url = next((e.url for e in await self.diary() if e.entry_id == str(entry_id) and e.url), None)
+        if not entry_url:
+            raise LetterboxdError("Can't update this entry: it's no longer in your recent diary feed.")
+        r = await self._request("GET", entry_url, check_signed_in=False)
+        if r.status_code >= 400:
+            raise LetterboxdError(f"Couldn't open the diary entry page {entry_url} (HTTP {r.status_code}).")
+        lid = entry_lid_from_page(r.text, film_lid)
+        if not lid:
+            raise LetterboxdError(f"Couldn't find the entry's id on {entry_url}; the site may have changed.")
+        return lid
+
     async def update_entry(self, entry_id: str, *, rating10: int | None, review: str | None, spoilers: bool,
                            film_id: str | None = None, watched: date | None = None, rewatch: bool = False,
-                           **_ignored: Any) -> None:
-        """Update an existing diary entry. Best guess at the site's update call (PATCH on the entry);
-        if Letterboxd rejects it, the watch keeps its 'add the review by hand' note."""
-        if not (film_id and watched):
-            raise LetterboxdError("Can't update this entry: its film id or watch date isn't on file.")
-        body = build_log_entry(lid=str(film_id), watched=watched, rating10=rating10, review=review, spoilers=spoilers,
-                               rewatch=rewatch)
-        await self._api("PATCH", f"/api/v0/production-log-entries/{entry_id}", body)
+                           entry_url: str | None = None, **_ignored: Any) -> None:
+        """Edit an existing diary entry the way the site's own edit form does:
+        PATCH /api/v0/production-log-entry/<entry lid>."""
+        if not watched:
+            raise LetterboxdError("Can't update this entry: its watch date isn't on file.")
+        lid = await self.entry_lid(entry_id, entry_url, film_id)
+        await self._api("PATCH", f"/api/v0/production-log-entry/{lid}",
+                        build_log_entry_update(watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+                                               rewatch=rewatch))
 
 
 def _api_message(data: dict | None) -> str | None:
@@ -570,14 +610,19 @@ def _api_message(data: dict | None) -> str | None:
 
 
 def _entry_id_from(data: Any) -> str | None:
-    """Find the new log entry's id in the API's answer, wherever it put it."""
+    """Find the new log entry's id in the API's answer, wherever it put it. The short id (lid) is
+    preferred, since that's what the edit call wants."""
     if not isinstance(data, dict):
         return None
-    for key in ("id", "logEntryId", "viewingId", "diaryEntryId", "lid"):
+    for key in ("lid", "entryLid", "logEntryLid"):
+        v = data.get(key)
+        if v and isinstance(v, str):
+            return v
+    for key in ("id", "logEntryId", "viewingId", "diaryEntryId"):
         v = data.get(key)
         if v and isinstance(v, (str, int)):
             return str(v)
-    for key in ("logEntry", "entry", "diaryEntry", "data", "result"):
+    for key in ("logEntry", "entry", "diaryEntry", "productionLogEntry", "data", "result"):
         found = _entry_id_from(data.get(key))
         if found:
             return found

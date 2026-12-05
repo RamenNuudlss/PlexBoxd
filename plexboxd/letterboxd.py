@@ -58,6 +58,7 @@ class DiaryEntry:
     watched_date: date | None
     rewatch: bool
     tmdb_id: str | None = None
+    url: str | None = None        # the entry's own page (from the RSS feed), used to find its short id
 
     def same_film(self, film: Film) -> bool:
         if self.film_id and self.film_id == str(film.film_id):

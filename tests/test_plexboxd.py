@@ -492,7 +492,7 @@ OLD_FILM_HTML = ('<html><head><meta property="og:title" content="Fight Club (199
 RSS = """<?xml version="1.0"?><rss xmlns:letterboxd="https://letterboxd.com" xmlns:tmdb="https://themoviedb.org">
 <channel><item><title>Fight Club, 1999 - ★★★★½</title><guid isPermaLink="false">letterboxd-watch-910</guid>
 <letterboxd:watchedDate>2026-11-04</letterboxd:watchedDate><letterboxd:rewatch>Yes</letterboxd:rewatch>
-<letterboxd:filmTitle>Fight Club</letterboxd:filmTitle><tmdb:movieId>550</tmdb:movieId></item>
+<letterboxd:filmTitle>Fight Club</letterboxd:filmTitle><tmdb:movieId>550</tmdb:movieId><link>https://letterboxd.com/ramen/film/fight-club/</link></item>
 <item><title>A list</title><guid>letterboxd-list-5</guid></item>
 <item><title>Heat, 1995</title><guid>letterboxd-review-911</guid><letterboxd:watchedDate>2026-11-01</letterboxd:watchedDate>
 <letterboxd:rewatch>No</letterboxd:rewatch><tmdb:movieId>949</tmdb:movieId></item></channel></rss>"""
@@ -583,7 +583,9 @@ class FakeSite:
             return httpx.Response(404, text="nope")
         if path == "/ramen/rss/":
             return httpx.Response(200, text=RSS)
-        if path == "/api/v0/production-log-entries" or path.startswith("/api/v0/production-log-entries/"):
+        if path == "/ramen/film/fight-club/":
+            return httpx.Response(200, text='<a href="https://boxd.it/2a9q">film</a> <a href="https://boxd.it/hEbKaz">entry</a>')
+        if path == "/api/v0/production-log-entries" or path.startswith("/api/v0/production-log-entry/"):
             if not signed_in:
                 return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
             body = json.loads(req.content.decode())
@@ -593,7 +595,9 @@ class FakeSite:
             self.posts.append(body)
             if body["_csrf_header"] != "tok":
                 return httpx.Response(403, json={"message": "bad csrf"})
-            return httpx.Response(200, json={"logEntry": {"id": "910", "productionId": body["productionId"]}})
+            if req.method == "POST":
+                return httpx.Response(200, json={"lid": "hEbKaz", "id": 910, "productionId": body["productionId"]})
+            return httpx.Response(200, json={"lid": path.rsplit("/", 1)[-1]})
         if path == "/s/save-diary-entry":
             if not signed_in:
                 return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
@@ -635,14 +639,19 @@ def test_web_client_cookie_signin_solver_and_logging():
     assert len(feed) == 2 and feed[0].tmdb_id == "550"
     vid = run(lb.create_entry(member_id="ramen", film=film, watched=date(2026, 11, 4), rating10=9,
                               review="Great.", spoilers=False, rewatch=True))
-    assert vid == "910"  # from the API's answer
+    assert vid == "hEbKaz"  # the short id from the API's answer
     p = site.posts[-1]
     assert p["_method"] == "POST" and p["_path"] == "/api/v0/production-log-entries"
     assert p["productionId"] == "2a9q" and p["rating"] == 4.5 and p["diaryDetails"] == {"diaryDate": "2026-11-04", "rewatch": True}
     assert p["review"] == {"text": "Great.", "containsSpoilers": False} and "application/json" in p["_ctype"]
-    run(lb.update_entry("910", rating10=8, review="Edited.", spoilers=True, film_id="2a9q", watched=date(2026, 11, 4)))
+    run(lb.update_entry("hEbKaz", rating10=8, review="Edited.", spoilers=True, film_id="2a9q", watched=date(2026, 11, 4)))
     p = site.posts[-1]
-    assert p["_method"] == "PATCH" and p["_path"].endswith("/910") and p["review"]["containsSpoilers"] is True
+    assert p["_method"] == "PATCH" and p["_path"] == "/api/v0/production-log-entry/hEbKaz"
+    assert p["review"]["containsSpoilers"] is True and "productionId" not in p and p["privacyPolicy"] is None
+    # an entry known only by its RSS numeric id: its page gives the short id
+    run(lb.update_entry("910", rating10=7, review=None, spoilers=False, film_id="2a9q", watched=date(2026, 11, 4),
+                        entry_url="https://letterboxd.com/ramen/film/fight-club/"))
+    assert site.posts[-1]["_path"] == "/api/v0/production-log-entry/hEbKaz" and site.posts[-1]["rating"] == 3.5
     # a film cached by an older Plexboxd with the numeric id gets re-resolved to its LID
     old = Film(film_id="2651", slug="fight-club", url="https://letterboxd.com/film/fight-club/", tmdb_id=None)
     run(lb.create_entry(member_id="ramen", film=old, watched=date(2026, 11, 5), rating10=None, review=None,
