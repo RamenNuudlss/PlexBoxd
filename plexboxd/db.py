@@ -135,6 +135,14 @@ class DB:
             self._conn.execute(f"UPDATE watches SET {cols} WHERE id=?", (*fields.values(), watch_id))
             self._conn.commit()
 
+    def release_previews(self, now: int) -> int:
+        """Queue every entry held by preview mode for posting now. Returns how many."""
+        with self._lock:
+            cur = self._conn.execute("UPDATE watches SET status='waiting', due_at=?, error=NULL WHERE status='preview'",
+                                     (now,))
+            self._conn.commit()
+            return cur.rowcount
+
     def watch(self, watch_id: int) -> dict | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM watches WHERE id=?", (watch_id,)).fetchone()

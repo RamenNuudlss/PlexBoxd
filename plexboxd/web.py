@@ -195,7 +195,11 @@ async def save_settings(request: Request):
             changes[key] = max(lo, int(form.get(key, "")))
         except ValueError:
             pass
+    was_preview = S.db.settings()["preview_mode"]
     S.db.update_settings(**changes)
+    released = 0
+    if was_preview and not changes["preview_mode"]:
+        released = S.db.release_previews(int(time.time()))
     sf = form.get("sync_from")
     if sf:
         try:
@@ -206,6 +210,9 @@ async def save_settings(request: Request):
         except ValueError:
             pass
     S.engine.wake()
+    if released:
+        return go("/", f"Settings saved. Preview mode is off, so the {released} held entr{'y' if released == 1 else 'ies'} "
+                       "will post now.")
     return go("/", "Settings saved.")
 
 

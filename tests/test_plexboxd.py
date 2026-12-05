@@ -702,3 +702,16 @@ def test_web_app_in_web_mode(tmp_path, monkeypatch):
         assert r.status_code == 303 and "don%27t%20include" in r.headers["location"]
         r = c.get("/doctor.json")
         assert any(x["check"] == "Letterboxd mode" for x in r.json())
+
+
+def test_turning_preview_off_releases_held_entries(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=True)
+    start(db)
+    add_play(plex, int(time.time()) - 3600)
+    run(eng.poll_once())
+    assert db.recent_watches()[0]["status"] == "preview"
+    assert db.release_previews(int(time.time())) == 1
+    db.update_settings(preview_mode=False)
+    run(eng.poll_once())
+    assert db.recent_watches()[0]["status"] == "synced"
