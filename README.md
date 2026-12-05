@@ -146,7 +146,7 @@ Everything happens at `http://<your-server-ip>:8977`:
 |---|---|---|
 | Needs | A Letterboxd account, plus the Cloudflare solver | Your own API client ID and secret from Letterboxd |
 | How it signs in | Your browser cookies, or username + password sent to letterboxd.com's sign-in form | Letterboxd's OAuth sign-in page |
-| How it logs | The site's own diary form (`/s/save-diary-entry`) | The official API |
+| How it logs | The site's own log call (`/api/v0/production-log-entries`) | The official API |
 | Duplicate / rewatch check | Your public RSS feed (last ~50 entries) | Your log entries via the API |
 | Official? | No. Can break when the site changes | Yes |
 

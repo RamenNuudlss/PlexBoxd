@@ -90,7 +90,8 @@ def slug_from_url(url: str) -> str | None:
 def parse_film_page(html: str, url: str) -> Film | None:
     """Pull the numeric film id (and name/year) out of a letterboxd.com/film/<slug>/ page.
 
-    The current site exposes it as "film:<id>" in a few places:
+    Preferred: the short LID from the production:identifier meta tag (used by the diary API).
+    Fallbacks expose the numeric id as "film:<id>" in a few places:
       <meta name="production:identifier" content="{&quot;lid&quot;:&quot;2a9q&quot;,&quot;uid&quot;:&quot;film:51568&quot;,...}">
       data.viewingable.uid = 'film:51568';        (window.__BXD_DATA script)
       data-production-uid="film:51568"            (backdrop wrapper)
@@ -101,9 +102,13 @@ def parse_film_page(html: str, url: str) -> Film | None:
     m = re.search(r'<meta\s+name="production:identifier"\s+content="([^"]*)"', html)
     if m:
         ident = unescape(m.group(1))
-        um = re.search(r'"uid"\s*:\s*"film:(\d+)"', ident)
-        if um:
-            film_id = um.group(1)
+        lm = re.search(r'"lid"\s*:\s*"([A-Za-z0-9]+)"', ident)
+        if lm:
+            film_id = lm.group(1)  # the short LID (boxd.it/<lid>) is what the diary API wants
+        else:
+            um = re.search(r'"uid"\s*:\s*"film:(\d+)"', ident)
+            if um:
+                film_id = um.group(1)
     if not film_id:
         m = re.search(r"viewingable\.uid\s*=\s*'film:(\d+)'", html)
         if m:
@@ -160,17 +165,31 @@ def parse_rss(xml_text: str) -> list[DiaryEntry]:
     return entries
 
 
+def build_log_entry(*, lid: str, watched: date, rating10: int | None, review: str | None, spoilers: bool,
+                    rewatch: bool) -> dict:
+    """Body for POST /api/v0/production-log-entries, as the site's own log form sends it (Dec 2025):
+    {"productionId": "<lid>", "diaryDetails": {"diaryDate": "2026-12-05", "rewatch": true},
+     "tags": [], "rating": 0.5-5 (stars, half steps), "like": false, review fields when there is a review}
+    """
+    body: dict[str, Any] = {
+        "productionId": lid,
+        "diaryDetails": {"diaryDate": watched.isoformat(), "rewatch": bool(rewatch)},
+        "tags": [],
+        "like": False,
+    }
+    if rating10:
+        body["rating"] = max(1, min(10, int(rating10))) / 2
+    if review:
+        body["review"] = {"text": review, "containsSpoilers": bool(spoilers)}
+    return body
+
+
 def build_diary_form(*, film_id: str, watched: date, rating10: int | None, review: str | None,
                      spoilers: bool, rewatch: bool, viewing_id: str | None = None) -> dict[str, str]:
-    # Field names as of Dec 2025: the film is identified by viewingableUid ("film:<id>"), not filmId.
+    """Legacy /s/save-diary-entry form (kept for reference; the site now uses build_log_entry)."""
     uid = str(film_id) if str(film_id).startswith("film:") else f"film:{film_id}"
-    form = {
-        "viewingableUid": uid,
-        "viewingableType": "film",
-        "specifiedDate": "true",
-        "viewingDateStr": watched.isoformat(),
-        "rewatch": "true" if rewatch else "false",
-    }
+    form = {"viewingableUid": uid, "viewingableType": "film", "specifiedDate": "true",
+            "viewingDateStr": watched.isoformat(), "rewatch": "true" if rewatch else "false"}
     if viewing_id:
         form["viewingId"] = str(viewing_id)
     if rating10:
@@ -306,33 +325,42 @@ class LetterboxdWebClient:
             h.update({"Origin": BASE, "X-Requested-With": "XMLHttpRequest"})
         return h
 
-    async def _request(self, method: str, path: str, *, data: dict | None = None, check_signed_in: bool = True,
+    async def _request(self, method: str, path: str, *, data: dict | None = None, json_body: Any = None,
+                       headers: dict[str, str] | None = None, check_signed_in: bool = True,
                        _retry: bool = True) -> httpx.Response:
         url = path if path.startswith("http") else f"{BASE}{path}"
-        if self.via_solver == "all":
+        if self.via_solver == "all" and json_body is None:
             r = await self._via_solver(method, url, data)
         else:
-            r = await self._fetch(method, url, data)
+            # JSON API calls always go direct: the solver can only submit url-encoded forms.
+            r = await self._fetch(method, url, data, json_body=json_body, extra_headers=headers)
             if looks_like_challenge(r.status_code, r.headers, r.text):
                 if not _retry:
                     raise Blocked("Cloudflare is still challenging requests after the solver ran. Try "
                                   "LETTERBOXD_VIA_SOLVER=all, or check that Plexboxd and the solver share the "
                                   "same public IP address.")
                 await self._solve(url if method == "GET" else f"{BASE}/")
-                return await self._request(method, path, data=data, check_signed_in=check_signed_in, _retry=False)
+                return await self._request(method, path, data=data, json_body=json_body, headers=headers,
+                                           check_signed_in=check_signed_in, _retry=False)
         if check_signed_in and self._looks_signed_out(r):
             if _retry and await self._auto_relogin():
-                return await self._request(method, path, data=data, check_signed_in=check_signed_in, _retry=False)
+                return await self._request(method, path, data=data, json_body=json_body, headers=headers,
+                                           check_signed_in=check_signed_in, _retry=False)
             raise NotSignedIn("Your Letterboxd session has expired. Sign in to Letterboxd again from the dashboard.")
         return r
 
-    async def _fetch(self, method: str, url: str, data: dict | None) -> httpx.Response:
+    async def _fetch(self, method: str, url: str, data: dict | None, *, json_body: Any = None,
+                     extra_headers: dict[str, str] | None = None) -> httpx.Response:
         """One request, following redirects by hand so every hop carries our cookie jar and User-Agent
         (httpx drops a hand-made Cookie header on redirects)."""
         history: list[httpx.Response] = []
         for _ in range(8):
+            headers = self._headers(post=method != "GET")
+            if json_body is not None:
+                headers["Accept"] = "application/json"
+            headers.update(extra_headers or {})
             try:
-                r = await self._http.request(method, url, data=data, headers=self._headers(post=method != "GET"))
+                r = await self._http.request(method, url, data=data, json=json_body, headers=headers)
             except httpx.HTTPError as e:
                 raise LetterboxdError(f"Couldn't reach letterboxd.com: {e}") from e
             new_cookies = _set_cookies(r)
@@ -342,7 +370,7 @@ class LetterboxdWebClient:
                 history.append(r)
                 url = str(r.url.join(r.headers["location"]))
                 if r.status_code in (301, 302, 303):
-                    method, data = "GET", None
+                    method, data, json_body = "GET", None, None
                 continue
             r.history = history
             return r
@@ -398,6 +426,22 @@ class LetterboxdWebClient:
         if result in (False, "error", "failure") or (data.get("messages") and not result):
             msgs = ", ".join(str(m) for m in data.get("messages") or []) or json.dumps(data)[:200]
             raise LetterboxdError(f"Letterboxd refused the diary entry: {msgs}")
+        return data
+
+    async def _api(self, method: str, path: str, body: Any, *, referer: str | None = None) -> dict:
+        """Call one of the site's own JSON endpoints (/api/v0/...) the way its log form does."""
+        headers = {"X-Csrf-Token": await self._csrf(), "Referer": referer or f"{BASE}/"}
+        safe = {k: (v if k != "review" else "<review>") for k, v in body.items()} if isinstance(body, dict) else body
+        log.info("%s %s body=%s", method, path, safe)
+        r = await self._request(method, path, json_body=body, headers=headers)
+        ctype = r.headers.get("content-type", "?")
+        log.info("%s %s -> HTTP %s (%s, %d bytes)", method, path, r.status_code, ctype, len(r.content or b""))
+        data = _json_or_none(r)
+        if r.status_code >= 400:
+            msg = _api_message(data) or (r.text or "")[:200]
+            raise LetterboxdError(f"letterboxd.com answered HTTP {r.status_code} to {path}: {msg}")
+        if data is None:
+            raise LetterboxdError(f"letterboxd.com didn't answer {path} with JSON; the site may have changed.")
         return data
 
     # ---- the interface the sync engine uses (same as LetterboxdClient) ------------------
@@ -462,14 +506,26 @@ class LetterboxdWebClient:
                 best = best or e.entry_id
         return best
 
+    async def _lid_for(self, film: Film) -> str:
+        """The film's short LID. Films cached by an older Plexboxd carry the numeric id; re-resolve those."""
+        if film.film_id and not str(film.film_id).isdigit():
+            return str(film.film_id)
+        fresh = await self.resolve_film(film.tmdb_id, None) if film.tmdb_id else None
+        if not fresh or str(fresh.film_id).isdigit():
+            raise LetterboxdError(f"Couldn't find the Letterboxd id for {film.name or film.slug}; retry later.")
+        film.film_id = fresh.film_id
+        return fresh.film_id
+
     async def create_entry(self, *, member_id: str | None, film: Film, watched: date, rating10: int | None,
                            review: str | None, spoilers: bool, rewatch: bool) -> str | None:
-        data = await self._post_form("/s/save-diary-entry", build_diary_form(
-            film_id=film.film_id, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
-            rewatch=rewatch))
-        viewing_id = _viewing_id_from(data)
-        if viewing_id:
-            return viewing_id
+        lid = await self._lid_for(film)
+        data = await self._api("POST", "/api/v0/production-log-entries",
+                               build_log_entry(lid=lid, watched=watched, rating10=rating10, review=review,
+                                               spoilers=spoilers, rewatch=rewatch),
+                               referer=film.url or f"{BASE}/")
+        entry_id = _entry_id_from(data)
+        if entry_id:
+            return entry_id
         try:
             return await self.find_entry(member_id, film, watched)
         except LetterboxdError as e:
@@ -479,12 +535,43 @@ class LetterboxdWebClient:
     async def update_entry(self, entry_id: str, *, rating10: int | None, review: str | None, spoilers: bool,
                            film_id: str | None = None, watched: date | None = None, rewatch: bool = False,
                            **_ignored: Any) -> None:
-        """The diary form always saves the whole entry, so the film, date and rewatch flag are needed too."""
+        """Update an existing diary entry. Best guess at the site's update call (PATCH on the entry);
+        if Letterboxd rejects it, the watch keeps its 'add the review by hand' note."""
         if not (film_id and watched):
             raise LetterboxdError("Can't update this entry: its film id or watch date isn't on file.")
-        await self._post_form("/s/save-diary-entry", build_diary_form(
-            film_id=film_id, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
-            rewatch=rewatch, viewing_id=entry_id))
+        lid = str(film_id)
+        if lid.isdigit():
+            raise LetterboxdError("This entry was logged by an older Plexboxd; update the review on Letterboxd by hand.")
+        body = build_log_entry(lid=lid, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+                               rewatch=rewatch)
+        await self._api("PATCH", f"/api/v0/production-log-entries/{entry_id}", body)
+
+
+def _api_message(data: dict | None) -> str | None:
+    if not data:
+        return None
+    for key in ("message", "error", "detail"):
+        if data.get(key):
+            return str(data[key])
+    msgs = data.get("messages") or data.get("errors")
+    if msgs:
+        return ", ".join(str(m.get("message", m) if isinstance(m, dict) else m) for m in msgs)
+    return None
+
+
+def _entry_id_from(data: Any) -> str | None:
+    """Find the new log entry's id in the API's answer, wherever it put it."""
+    if not isinstance(data, dict):
+        return None
+    for key in ("id", "logEntryId", "viewingId", "diaryEntryId", "lid"):
+        v = data.get(key)
+        if v and isinstance(v, (str, int)):
+            return str(v)
+    for key in ("logEntry", "entry", "diaryEntry", "data", "result"):
+        found = _entry_id_from(data.get(key))
+        if found:
+            return found
+    return None
 
 
 def _set_cookies(r: httpx.Response) -> dict[str, str]:
@@ -511,9 +598,3 @@ def _json_or_none(r: httpx.Response) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _viewing_id_from(data: dict) -> str | None:
-    for key in ("viewingId", "id", "logEntryId", "diaryEntryId"):
-        v = data.get(key)
-        if v and str(v).isdigit():
-            return str(v)
-    return None

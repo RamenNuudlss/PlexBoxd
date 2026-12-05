@@ -464,8 +464,8 @@ def test_web_app_letterboxd_sign_in(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- Web mode (no API) + Cloudflare solver
 
 from plexboxd import solver as solver_mod
-from plexboxd.letterboxd_web import (LetterboxdWebClient, build_diary_form, parse_cookie_header, parse_film_page,
-                                     parse_rss)
+from plexboxd.letterboxd_web import (LetterboxdWebClient, build_diary_form, build_log_entry, parse_cookie_header,
+                                     parse_film_page, parse_rss)
 
 FILM_HTML = ('<html><head><meta name="production:identifier" content="{&quot;lid&quot;:&quot;2a9q&quot;,&quot;uid&quot;:'
              '&quot;film:2651&quot;,&quot;type&quot;:&quot;film&quot;}"><meta property="og:url" content="https://letterboxd.com/film/fight-club/">'
@@ -493,7 +493,7 @@ def test_parse_cookie_header_formats():
 
 def test_parse_film_page_and_rss():
     f = parse_film_page(FILM_HTML, "https://letterboxd.com/film/fight-club/")
-    assert (f.film_id, f.slug, f.name, f.year, f.tmdb_id) == ("2651", "fight-club", "Fight Club", 1999, "550")
+    assert (f.film_id, f.slug, f.name, f.year, f.tmdb_id) == ("2a9q", "fight-club", "Fight Club", 1999, "550")
     assert parse_film_page(OLD_FILM_HTML, "https://letterboxd.com/film/fight-club/").film_id == "2651"
     only_script = "<script>data.viewingable.uid = 'film:77';</script>"
     assert parse_film_page(only_script, "https://letterboxd.com/film/x/").film_id == "77"
@@ -501,6 +501,16 @@ def test_parse_film_page_and_rss():
     entries = parse_rss(RSS)
     assert [(e.entry_id, e.tmdb_id, e.rewatch, e.watched_date) for e in entries] == \
         [("910", "550", True, date(2026, 11, 4)), ("911", "949", False, date(2026, 11, 1))]
+
+
+def test_log_entry_body():
+    body = build_log_entry(lid="2a9q", watched=date(2026, 12, 4), rating10=9, review="Great.", spoilers=True, rewatch=False)
+    assert body == {"productionId": "2a9q", "diaryDetails": {"diaryDate": "2026-12-04", "rewatch": False}, "tags": [],
+                    "like": False, "rating": 4.5, "review": {"text": "Great.", "containsSpoilers": True}}
+    bare = build_log_entry(lid="Fbai", watched=date(2026, 12, 5), rating10=None, review=None, spoilers=False, rewatch=True)
+    assert bare == {"productionId": "Fbai", "diaryDetails": {"diaryDate": "2026-12-05", "rewatch": True}, "tags": [],
+                    "like": False}
+    assert build_log_entry(lid="x", watched=date(2026, 1, 1), rating10=1, review=None, spoilers=False, rewatch=False)["rating"] == 0.5
 
 
 def test_diary_form():
@@ -559,6 +569,17 @@ class FakeSite:
             return httpx.Response(404, text="nope")
         if path == "/ramen/rss/":
             return httpx.Response(200, text=RSS)
+        if path == "/api/v0/production-log-entries" or path.startswith("/api/v0/production-log-entries/"):
+            if not signed_in:
+                return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
+            body = json.loads(req.content.decode())
+            body["_method"], body["_path"] = req.method, path
+            body["_csrf_header"] = req.headers.get("x-csrf-token")
+            body["_ctype"] = req.headers.get("content-type")
+            self.posts.append(body)
+            if body["_csrf_header"] != "tok":
+                return httpx.Response(403, json={"message": "bad csrf"})
+            return httpx.Response(200, json={"logEntry": {"id": "910", "productionId": body["productionId"]}})
         if path == "/s/save-diary-entry":
             if not signed_in:
                 return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
@@ -594,16 +615,25 @@ def test_web_client_cookie_signin_solver_and_logging():
     assert me == {"id": "ramen", "username": "ramen", "displayName": "ramen"}
     assert site.solver_calls == 1 and state["s"]["user_agent"] == "SolverBrowser/1.0"
     film = run(lb.resolve_film("550", None))
-    assert (film.film_id, film.slug, film.tmdb_id) == ("2651", "fight-club", "550")
+    assert (film.film_id, film.slug, film.tmdb_id) == ("2a9q", "fight-club", "550")
     assert run(lb.resolve_film("999999", None)) is None
     feed = run(lb.diary("ramen"))
     assert len(feed) == 2 and feed[0].tmdb_id == "550"
     vid = run(lb.create_entry(member_id="ramen", film=film, watched=date(2026, 11, 4), rating10=9,
                               review="Great.", spoilers=False, rewatch=True))
-    assert vid == "910"  # looked up in the RSS feed afterwards
-    assert site.posts[-1]["viewingableUid"] == "film:2651" and site.posts[-1]["rating"] == "9" and site.posts[-1]["rewatch"] == "true"
-    run(lb.update_entry("910", rating10=8, review="Edited.", spoilers=True, film_id="2651", watched=date(2026, 11, 4)))
-    assert site.posts[-1]["viewingId"] == "910" and site.posts[-1]["containsSpoilers"] == "true"
+    assert vid == "910"  # from the API's answer
+    p = site.posts[-1]
+    assert p["_method"] == "POST" and p["_path"] == "/api/v0/production-log-entries"
+    assert p["productionId"] == "2a9q" and p["rating"] == 4.5 and p["diaryDetails"] == {"diaryDate": "2026-11-04", "rewatch": True}
+    assert p["review"] == {"text": "Great.", "containsSpoilers": False} and "application/json" in p["_ctype"]
+    run(lb.update_entry("910", rating10=8, review="Edited.", spoilers=True, film_id="2a9q", watched=date(2026, 11, 4)))
+    p = site.posts[-1]
+    assert p["_method"] == "PATCH" and p["_path"].endswith("/910") and p["review"]["containsSpoilers"] is True
+    # a film cached by an older Plexboxd with the numeric id gets re-resolved to its LID
+    old = Film(film_id="2651", slug="fight-club", url="https://letterboxd.com/film/fight-club/", tmdb_id="550")
+    run(lb.create_entry(member_id="ramen", film=old, watched=date(2026, 11, 5), rating10=None, review=None,
+                        spoilers=False, rewatch=False))
+    assert site.posts[-1]["productionId"] == "2a9q" and old.film_id == "2a9q"
     assert site.solver_calls == 1  # the clearance kept working; no second solve
     run(lb.close())
 
@@ -619,7 +649,7 @@ def test_web_client_password_signin_and_expiry():
     # session gone: the site bounces to sign-in -> NotSignedIn, and the engine holds entries
     state["s"]["cookies"]["letterboxd.user.CURRENT"] = "stale"
     with pytest.raises(NotSignedIn):
-        run(lb.create_entry(member_id="ramen", film=Film("2651", "fight-club", "", tmdb_id="550"),
+        run(lb.create_entry(member_id="ramen", film=Film("2a9q", "fight-club", "", tmdb_id="550"),
                             watched=date(2026, 11, 4), rating10=None, review=None, spoilers=False, rewatch=False))
     run(lb.close())
 
