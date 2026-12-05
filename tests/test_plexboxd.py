@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -211,6 +211,19 @@ class FakePlex:
         if self.review_error:
             raise PlexError(self.review_error)
         return self.reviews.get(plex_id)
+
+    # review/rating scan (community profile) and Plex's catalogue
+    activities: dict[str, list] = {}
+    provider: dict[str, dict] = {}
+
+    async def my_activities(self, kind, uuid, since=None, page_size=50, max_pages=200):
+        return [a for a in self.activities.get(kind, []) if not since or a.timestamp >= since]
+
+    async def provider_item(self, plex_id):
+        return self.provider.get(plex_id)
+
+    async def find_by_guid(self, guid):
+        return [it for it in self.items.values() if it.get("guid") == guid]
 
 
 class FakeLB:
@@ -716,3 +729,77 @@ def test_turning_preview_off_releases_held_entries(setup):
     db.update_settings(preview_mode=False)
     run(eng.poll_once())
     assert db.recent_watches()[0]["status"] == "synced"
+
+
+# ---------------------------------------------------------------- Plex review scan (no watch needed)
+
+from plexboxd.plex import PlexActivity
+
+
+def _review(activity_id, plex_id, title, when, message="Great.", rating=9.0, kind="review"):
+    return PlexActivity(activity_id=activity_id, kind=kind, date=when, plex_id=plex_id, title=title, year=1999,
+                        media_type="MOVIE", message=message, has_spoilers=False, rating=rating)
+
+
+def test_review_scan_logs_film_never_watched_on_plex(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True)
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    plex.activities = {"review": [_review("r1", "abc", "Fight Club", "2026-11-20T18:00:00.000Z")]}
+    plex.provider["abc"] = {"title": "Fight Club", "year": 1999, "guid": "plex://movie/abc",
+                            "Guid": [{"id": "tmdb://550"}]}
+    assert run(eng.poll_once())["new"] == 1
+    w = db.recent_watches()[0]
+    assert w["status"] == "synced" and w["rating_key"] == "plex:abc" and w["review"] == "Great."
+    assert lb.created[-1]["watched"] == date(2026, 11, 20) and lb.created[-1]["review"] == "Great." \
+        and lb.created[-1]["rating10"] == 9
+    # second poll: nothing new, nothing duplicated
+    assert run(eng.poll_once())["new"] == 0 and len(lb.created) == 1
+
+
+def test_review_scan_updates_existing_letterboxd_entry(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True)
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    plex.activities = {"review": [_review("r1", "abc", "Fight Club", "2026-11-20T18:00:00.000Z")]}
+    plex.provider["abc"] = {"title": "Fight Club", "year": 1999, "guid": "plex://movie/abc",
+                            "Guid": [{"id": "tmdb://550"}]}
+    lb.feed = [DiaryEntry("LE1", "2b8a", date(2026, 10, 2), False)]
+    run(eng.poll_once())
+    w = db.recent_watches()[0]
+    assert w["status"] == "synced" and w["lb_viewing_id"] == "LE1" and lb.created == []
+    assert lb.updated[-1][0] == "LE1" and lb.updated[-1][1]["review"] == "Great."
+
+
+def test_review_scan_skips_films_covered_by_a_watch_and_non_movies(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True, rating_scan=False, grace_minutes=0)
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    add_play(plex, int(time.time()) - 3600)          # Fight Club watched on Plex (rating key 100, guid abc)
+    run(eng.poll_once())                              # logs it from the watch
+    assert len(lb.created) == 1
+    show = _review("r2", "zzz", "Some Show", "2026-11-21T18:00:00.000Z")
+    show.media_type = "SHOW"
+    bare_rating = _review("r3", "qqq", "Rated Only", "2026-11-22T18:00:00.000Z", message="", rating=6.0, kind="rating")
+    plex.activities = {"review": [_review("r1", "abc", "Fight Club", "2026-11-20T18:00:00.000Z"), show],
+                       "rating": [bare_rating]}
+    assert run(eng.poll_once())["new"] == 0
+    # turning on the rating scan picks up the bare rating
+    db.update_settings(rating_scan=True)
+    plex.provider["qqq"] = {"title": "Rated Only", "year": 1999, "guid": "plex://movie/qqq", "Guid": [{"id": "tmdb://550"}]}
+    assert run(eng.poll_once())["new"] == 1
+    rated = [w for w in db.recent_watches() if w["rating_key"] == "plex:qqq"]
+    assert rated and rated[0]["status"] == "synced" and rated[0]["rating"] == 6 and rated[0]["review"] is None
+
+
+def test_review_scan_from_date_filters(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True,
+                       review_scan_from=int(datetime(2026, 11, 1).timestamp()))
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    plex.activities = {"review": [_review("old", "abc", "Fight Club", "2025-01-01T00:00:00.000Z")]}
+    assert run(eng.poll_once())["new"] == 0

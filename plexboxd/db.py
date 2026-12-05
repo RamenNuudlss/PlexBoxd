@@ -18,6 +18,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "sync_rewatches": True,
     "preview_mode": True,         # queue entries for approval instead of posting them
     "plex_account_id": 1,         # 1 = the server owner on your Plex server
+    "review_scan": False,         # also log films you reviewed on Plex, even with no Plex watch
+    "rating_scan": False,         # ... and films you only star-rated on Plex
+    "review_scan_from": None,     # unix seconds; None = all of your Plex reviews, however old
 }
 
 SCHEMA = """
@@ -116,16 +119,26 @@ class DB:
 
     # ---- watches ---------------------------------------------------------
     def add_watch(self, *, history_key: str, rating_key: str, title: str | None,
-                  year: int | None, viewed_at: int, due_at: int) -> bool:
+                  year: int | None, viewed_at: int, due_at: int, **extra: Any) -> bool:
         """Insert a new watch. Returns False if it was already known."""
+        cols = ["history_key", "rating_key", "title", "year", "viewed_at", "due_at", "created_at", *extra]
+        vals = [history_key, rating_key, title, year, viewed_at, due_at, int(time.time()), *extra.values()]
         with self._lock:
             cur = self._conn.execute(
-                "INSERT OR IGNORE INTO watches(history_key, rating_key, title, year, viewed_at, due_at, created_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (history_key, rating_key, title, year, viewed_at, due_at, int(time.time())),
-            )
+                f"INSERT OR IGNORE INTO watches({', '.join(cols)}) VALUES({', '.join('?' * len(cols))})", vals)
             self._conn.commit()
             return cur.rowcount > 0
+
+    def watch_for_plex_item(self, plex_id: str, exclude_review_sourced: bool = True) -> dict | None:
+        """A live (not skipped) entry for this Plex film, if we already have one."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM watches WHERE status<>'skipped' AND (plex_guid=? OR rating_key=?) "
+                + ("AND rating_key NOT LIKE 'plex:%' " if exclude_review_sourced else "")
+                + "ORDER BY viewed_at DESC LIMIT 1",
+                (plex_id, f"plex:{plex_id}"),
+            ).fetchone()
+        return dict(row) if row else None
 
     def update_watch(self, watch_id: int, **fields: Any) -> None:
         if not fields:

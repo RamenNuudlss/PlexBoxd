@@ -236,6 +236,8 @@ def watch_rows(watches: list[dict]) -> str:
         title = escape(w.get("title") or "Unknown")
         year = f' <span class="muted">({w["year"]})</span>' if w.get("year") else ""
         tags = '<span class="tag">rewatch</span>' if w.get("rewatch") else ""
+        if str(w.get("rating_key") or "").startswith("plex:"):
+            tags += '<span class="tag">from Plex review</span>'
         if w.get("spoilers"):
             tags += '<span class="tag">spoilers</span>'
         link = ""
@@ -269,21 +271,27 @@ def settings_card(s: dict[str, Any], sync_from: int | None) -> str:
     def chk(name: str, label: str) -> str:
         return f'<label class="check"><input type="checkbox" name="{name}" value="1" {"checked" if s[name] else ""}> {label}</label>'
     sf = datetime.fromtimestamp(sync_from).strftime("%Y-%m-%d") if sync_from else ""
+    rsf = datetime.fromtimestamp(s["review_scan_from"]).strftime("%Y-%m-%d") if s.get("review_scan_from") else ""
     return f"""<div class="card"><h2>Settings</h2>
 <form method="post" action="/settings">
 {chk("preview_mode", "Preview mode (hold entries until I press Post)")}
 {chk("sync_ratings", "Sync star ratings")}
 {chk("sync_reviews", "Sync written reviews")}
 {chk("sync_rewatches", "Mark repeat watches as rewatches")}
+{chk("review_scan", "Also log films I reviewed on Plex, even without a Plex watch (dated the day of the review)")}
+{chk("rating_scan", "... and films I only star-rated on Plex")}
 <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin:6px 0 0">
 <div><label>Wait after a watch (minutes)</label><input type="number" min="0" name="grace_minutes" value="{s["grace_minutes"]}"></div>
 <div><label>Check Plex every (seconds)</label><input type="number" min="30" name="poll_seconds" value="{s["poll_seconds"]}"></div>
 <div><label>Pick up late reviews for (days)</label><input type="number" min="0" name="late_review_days" value="{s["late_review_days"]}"></div>
 <div><label>Plex account ID</label><input type="number" min="1" name="plex_account_id" value="{s["plex_account_id"]}"></div>
 <div><label>Only sync watches from</label><input type="date" name="sync_from" value="{sf}"></div>
+<div><label>Only scan Plex reviews from</label><input type="date" name="review_scan_from" value="{rsf}"></div>
 </div>
 <p class="muted" style="margin-top:10px;font-size:13px">The wait gives you time to rate and review on Plex before the entry is logged.
-Account ID 1 is the server owner. Moving "only sync from" earlier backfills older watches (check them in preview mode first).</p>
+Account ID 1 is the server owner. Moving "only sync from" earlier backfills older watches (check them in preview mode first).
+The Plex review scan reads your whole Plex review history unless you give it a start date; a film that's already in your
+Letterboxd diary gets the review added to that entry instead of a new one.</p>
 <div class="row"><button class="primary">Save settings</button></div></form></div>"""
 
 

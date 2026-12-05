@@ -140,6 +140,10 @@ Everything happens at `http://<your-server-ip>:8977`:
 - **Settings.** Everything in the table below.
 - **Diagnostics.** Live checks against Plex, Letterboxd and the Cloudflare solver with your sign-ins, for when something isn't syncing.
 
+## Films you reviewed on Plex but didn't watch there
+
+Plex lets you rate and review anything in its catalogue, not only what's in your library. Turn on **"Also log films I reviewed on Plex, even without a Plex watch"** in Settings and Plexboxd scans the reviews on your Plex profile (all of them, or from a date you choose) and logs each one to Letterboxd dated the day you wrote it, stars and text included. A film that's already in your Letterboxd diary gets the review added to that entry instead of a new one. A second toggle does the same for films you only star-rated. Entries from this scan are tagged "from Plex review" on the dashboard, and preview mode holds them like everything else, so turn it on first if you have a lot of old reviews.
+
 ## Letterboxd: web mode or API mode
 
 | | Web mode (default) | API mode |
@@ -333,6 +337,7 @@ In the <code>./data</code> folder next to your compose file: settings, sync hist
 - [x] Plex sign-in, watch history, ratings and reviews
 - [x] Rewatch detection, duplicate protection, preview mode, dashboard
 - [x] Web mode: no Letterboxd API needed, with a pluggable Cloudflare solver
+- [x] Reviews written on Plex are logged too, even for films you never played on Plex
 - [ ] Prebuilt Docker image on GitHub Container Registry
 - [ ] Multiple Plex users, each with their own Letterboxd account
 - [ ] Optional push notification when an entry is logged

@@ -26,6 +26,19 @@ def watch_date(viewed_at: int) -> date:
     return datetime.fromtimestamp(viewed_at).date()
 
 
+def is_review_sourced(w: dict) -> bool:
+    """Entries created from a Plex review/rating (not a Plex watch) carry rating_key 'plex:<metadata id>'."""
+    return str(w.get("rating_key") or "").startswith("plex:")
+
+
+def newest_in_feed(feed: list[DiaryEntry], film: Film | None) -> DiaryEntry | None:
+    """Your most recent diary entry for this film, if it's in the feed at all."""
+    if not film:
+        return None
+    hits = [e for e in feed if e.same_film(film) and e.watched_date]
+    return max(hits, key=lambda e: e.watched_date) if hits else None
+
+
 def is_duplicate(feed: list[DiaryEntry], film: Film | None, watched: date) -> bool:
     if not film:
         return False
@@ -95,6 +108,7 @@ class SyncEngine:
                 return summary
             try:
                 summary["new"] = await self._collect(plex)
+                summary["new"] += await self._collect_reviews(plex)
                 self._status("plex_status", True, "Connected")
                 if not (self.lb.signed_in() and self.db.get("lb_member_id")):
                     self._status("last_round", False, "Connect Letterboxd to start syncing.")
@@ -144,6 +158,44 @@ class SyncEngine:
         self.db.set("last_viewed_seen", newest)
         return added
 
+    # ---- step 1b: pick up films you reviewed or rated on Plex (no watch needed) -----
+    async def _collect_reviews(self, plex: PlexClient) -> int:
+        settings = self.db.settings()
+        kinds = [k for k, on in (("review", settings["review_scan"]), ("rating", settings["rating_scan"])) if on]
+        if not kinds:
+            return 0
+        uuid = self.db.get("plex_user_id")
+        since = settings.get("review_scan_from") or None
+        added = 0
+        for kind in kinds:
+            try:
+                activities = await plex.my_activities(kind, uuid, since=int(since) if since else None)
+                self._status("review_api_status", True, "Working")
+            except PlexError as e:
+                self._status("review_api_status", False, f"Scan of your Plex {kind}s failed: {e}")
+                log.warning("Plex %s scan failed: %s", kind, e)
+                continue
+            for a in activities:
+                if (a.media_type or "MOVIE").upper() != "MOVIE":
+                    continue
+                if kind == "rating" and a.message:
+                    continue  # it's a review; the review scan has it
+                if not a.message and not settings["rating_scan"]:
+                    continue  # a bare rating, and you didn't ask for those
+                if not a.message and a.rating in (None, 0):
+                    continue
+                if self.db.watch_for_plex_item(a.plex_id):
+                    continue  # a Plex watch already covers this film; late-review pickup handles the text
+                ts = a.timestamp or int(time.time())
+                if self.db.add_watch(history_key=f"{kind}:{a.activity_id}", rating_key=f"plex:{a.plex_id}",
+                                     title=a.title, year=a.year, viewed_at=ts, due_at=int(time.time()),
+                                     plex_guid=a.plex_id, review=a.message or None,
+                                     spoilers=int(a.has_spoilers),
+                                     rating=plex_rating_to_letterboxd(a.rating) if settings["sync_ratings"] else None):
+                    added += 1
+                    log.info("New Plex %s to log: %s (%s)", kind, a.title, a.year)
+        return added
+
     # ---- step 2: enrich and log due watches ----------------------------------------
     async def _process_due(self, plex: PlexClient) -> int:
         n = 0
@@ -183,15 +235,28 @@ class SyncEngine:
 
     async def process_watch(self, plex: PlexClient, w: dict, force_post: bool = False) -> dict:
         settings = self.db.settings()
+        from_review = is_review_sourced(w)
         try:
-            meta = await plex.item(w["rating_key"])
-            if meta is None:
-                self.db.update_watch(w["id"], status="skipped",
-                                     error="This movie was removed from your Plex library before it could be matched.")
-                return self.db.watch(w["id"])
-            guids = parse_guids(meta)
-            rating = plex_rating_to_letterboxd(meta.get("userRating")) if settings["sync_ratings"] else None
-            review_text, spoilers = None, False
+            if from_review:
+                # No Plex watch behind this one: the film comes from Plex's catalogue, not your server.
+                plex_id = w["rating_key"][len("plex:"):]
+                meta = await plex.provider_item(plex_id) or {"title": w["title"], "year": w["year"],
+                                                                "guid": f"plex://movie/{plex_id}"}
+                guids = parse_guids(meta)
+                guids["plex"] = guids["plex"] or plex_id
+                if not (guids["tmdb"] or guids["imdb"]):
+                    # Plex's catalogue didn't give ids; maybe the film is on your server after all.
+                    guids.update({k: v for k, v in (await self._guids_from_server(plex, plex_id)).items() if v})
+                rating = w["rating"] if settings["sync_ratings"] else None
+            else:
+                meta = await plex.item(w["rating_key"])
+                if meta is None:
+                    self.db.update_watch(w["id"], status="skipped",
+                                         error="This movie was removed from your Plex library before it could be matched.")
+                    return self.db.watch(w["id"])
+                guids = parse_guids(meta)
+                rating = plex_rating_to_letterboxd(meta.get("userRating")) if settings["sync_ratings"] else None
+            review_text, spoilers = (w["review"], bool(w["spoilers"])) if from_review else (None, False)
             review = await self._my_review(plex, guids["plex"]) if settings["sync_reviews"] or settings["sync_ratings"] else None
             if review:
                 if settings["sync_reviews"] and review.message:
@@ -215,6 +280,28 @@ class SyncEngine:
 
             watched = watch_date(w["viewed_at"])
             feed = await self._feed()
+            existing = newest_in_feed(feed, film) if from_review else None
+            if existing and existing.entry_id and (review_text or rating):
+                # You already logged this film on Letterboxd: add the review/rating to that entry
+                # instead of creating a second one dated the day you reviewed it on Plex.
+                self.db.update_watch(w["id"], tmdb_id=guids["tmdb"], imdb_id=guids["imdb"], plex_guid=guids["plex"],
+                                     rating=rating, review=review_text, spoilers=int(spoilers),
+                                     lb_film_id=film.film_id, lb_slug=film.slug, lb_viewing_id=existing.entry_id,
+                                     title=meta.get("title") or w["title"], year=meta.get("year") or w["year"])
+                if settings["preview_mode"] and not force_post:
+                    self.db.update_watch(w["id"], status="preview", error=None)
+                    return self.db.watch(w["id"])
+                await self.lb.update_entry(existing.entry_id, rating10=rating, review=review_text, spoilers=spoilers,
+                                           film_id=film.film_id, watched=existing.watched_date,
+                                           rewatch=existing.rewatch)
+                self.db.update_watch(w["id"], status="synced", synced_at=int(time.time()),
+                                     review_synced=int(bool(review_text)), rating_synced=rating, error=None,
+                                     viewed_at=int(datetime.combine(existing.watched_date, datetime.min.time()).timestamp()))
+                self._status("lb_status", True, "Connected")
+                self._feed_cache = None
+                log.info("Added your Plex review of %s to its existing Letterboxd entry (%s)", w["title"],
+                         existing.watched_date)
+                return self.db.watch(w["id"])
             if is_duplicate(feed, film, watched):
                 self.db.update_watch(w["id"], status="skipped", tmdb_id=guids["tmdb"], imdb_id=guids["imdb"],
                                      lb_film_id=film.film_id, lb_slug=film.slug,
@@ -223,7 +310,7 @@ class SyncEngine:
 
             rewatch = False
             if settings["sync_rewatches"]:
-                rewatch = await self._is_rewatch(plex, w, guids, film, feed, watched)
+                rewatch = await self._is_rewatch(plex, w, guids, film, feed, watched, from_review)
 
             self.db.update_watch(w["id"], title=meta.get("title") or w["title"], year=meta.get("year") or w["year"],
                                  tmdb_id=guids["tmdb"], imdb_id=guids["imdb"], plex_guid=guids["plex"],
@@ -267,12 +354,21 @@ class SyncEngine:
             log.warning("Watch %s failed (attempt %s): %s", w.get("title"), attempts, e)
             return self.db.watch(w["id"])
 
+    async def _guids_from_server(self, plex: PlexClient, plex_id: str) -> dict:
+        try:
+            items = await plex.find_by_guid(f"plex://movie/{plex_id}")
+        except Exception:
+            return {}
+        return parse_guids(items[0]) if items else {}
+
     async def _is_rewatch(self, plex: PlexClient, w: dict, guids: dict, film: Film,
-                          feed: list[DiaryEntry], watched: date) -> bool:
+                          feed: list[DiaryEntry], watched: date, from_review: bool = False) -> bool:
         if self.db.earlier_synced(guids["tmdb"], guids["imdb"], w["viewed_at"], w["id"]):
             return True
         if earlier_in_feed(feed, film, watched):
             return True
+        if from_review:
+            return False
         try:
             history = await plex.item_history(w["rating_key"], int(self.db.settings()["plex_account_id"]))
         except Exception:
@@ -290,7 +386,7 @@ class SyncEngine:
         since = now - int(settings["late_review_days"]) * 86400
         for w in self.db.late_review_candidates(since, now - LATE_CHECK_EVERY):
             self.db.update_watch(w["id"], last_checked=now)
-            meta = await plex.item(w["rating_key"])
+            meta = None if is_review_sourced(w) else await plex.item(w["rating_key"])
             rating = w["rating"]
             if settings["sync_ratings"] and meta:
                 rating = plex_rating_to_letterboxd(meta.get("userRating")) or rating

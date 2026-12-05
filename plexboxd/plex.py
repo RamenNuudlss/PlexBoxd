@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -47,8 +48,64 @@ query PlexboxdReviews($metadataID: ID!, $first: PaginationInt!) {
 """.strip()
 
 
+# Everything you've reviewed (or rated) on Plex, from your community profile. Used for the
+# "log Plex reviews even without a Plex watch" scan. The feed mixes several node types, hence
+# the inline fragments. Override at /data/plex_review_scan_query.graphql if Plex changes it.
+DEFAULT_REVIEW_SCAN_QUERY = """
+query PlexboxdMyReviews($uuid: ID!, $first: PaginationInt!, $after: String) {
+  user(id: $uuid) {
+    reviews(first: $first, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on ActivityReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
+        ... on ActivityWatchReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
+        ... on ActivityRating { id date rating metadataItem { id title year type guid } }
+        ... on ActivityWatchRating { id date rating metadataItem { id title year type guid } }
+      }
+    }
+  }
+}
+""".strip()
+
+# Same, for star ratings given without a review (ratingsV2 on the profile).
+DEFAULT_RATING_SCAN_QUERY = DEFAULT_REVIEW_SCAN_QUERY.replace("PlexboxdMyReviews", "PlexboxdMyRatings") \
+    .replace("reviews(first: $first, after: $after)", "ratingsV2(first: $first, after: $after)")
+
+# Fallback if one of the *Watch* fragments turns out not to carry those fields.
+LEAN_SCAN_FRAGMENTS = """
+        __typename
+        ... on ActivityReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
+        ... on ActivityRating { id date rating metadataItem { id title year type guid } }
+"""
+
+METADATA_PROVIDER = "https://metadata.provider.plex.tv"
+
+
 class PlexError(Exception):
     pass
+
+
+@dataclass
+class PlexActivity:
+    """One review or rating from your Plex profile."""
+    activity_id: str
+    kind: str                 # "review" or "rating"
+    date: str                 # ISO 8601
+    plex_id: str              # Plex metadata id (the part after plex://movie/)
+    title: str | None
+    year: int | None
+    media_type: str | None    # "MOVIE", "SHOW", ...
+    message: str = ""
+    has_spoilers: bool = False
+    rating: float | None = None   # 0-10
+
+    @property
+    def timestamp(self) -> int:
+        try:
+            return int(datetime.fromisoformat(self.date.replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            return 0
 
 
 @dataclass
@@ -279,6 +336,73 @@ class PlexClient:
             updated_at=n.get("updatedAt") or n.get("date"),
         )
 
+    async def find_by_guid(self, guid: str) -> list[dict]:
+        """Items on your server with this plex:// guid (empty if the film isn't in your library)."""
+        mc = await self._pms("/library/all", {"guid": guid, "includeGuids": 1, "type": 1})
+        return mc.get("Metadata", []) or []
+
+    async def provider_item(self, plex_id: str) -> dict | None:
+        """Metadata for a film from Plex's own catalogue (works even if it isn't on your server)."""
+        try:
+            r = await self._http.get(f"{METADATA_PROVIDER}/library/metadata/{plex_id}",
+                                     headers=self._headers(self.token))
+        except httpx.HTTPError as e:
+            raise PlexError(f"Couldn't reach Plex's metadata service: {e}") from e
+        if r.status_code == 404:
+            return None
+        if r.status_code == 401:
+            raise PlexError("Plex sign-in expired. Sign in to Plex again.")
+        r.raise_for_status()
+        items = (r.json().get("MediaContainer") or {}).get("Metadata") or []
+        return items[0] if items else None
+
+    def _scan_query(self, kind: str) -> list[str]:
+        """The query to use (override file first), plus a leaner fallback."""
+        override = self.data_dir / f"plex_{kind}_scan_query.graphql"
+        if override.exists():
+            return [override.read_text(encoding="utf-8").strip()]
+        full = DEFAULT_REVIEW_SCAN_QUERY if kind == "review" else DEFAULT_RATING_SCAN_QUERY
+        lean_nodes = "nodes {" + LEAN_SCAN_FRAGMENTS + "      }"
+        lean = full[:full.index("nodes {")] + lean_nodes + full[full.index("      }\n    }\n  }\n}"):]
+        return [full, lean]
+
+    async def my_activities(self, kind: str, user_uuid: str, *, since: int | None = None,
+                            page_size: int = 50, max_pages: int = 200) -> list[PlexActivity]:
+        """Every review (kind="review") or rating (kind="rating") on your Plex profile, newest first.
+        Stops paging once entries are older than `since` (unix seconds)."""
+        if not user_uuid:
+            raise PlexError("No Plex user id on file. Sign in to Plex again.")
+        out: list[PlexActivity] = []
+        after: str | None = None
+        queries = self._scan_query(kind)
+        for _ in range(max_pages):
+            data = None
+            last_err: Exception | None = None
+            for q in list(queries):
+                try:
+                    data = await self._graphql(q, {"uuid": user_uuid, "first": page_size, "after": after})
+                    queries = [q]  # this one works; stop trying the others
+                    break
+                except PlexError as e:
+                    last_err = e
+            if data is None:
+                raise last_err or PlexError("Plex reviews scan failed.")
+            conn = (data.get("user") or {}).get("reviews" if kind == "review" else "ratingsV2") or {}
+            reached_older = False
+            for n in conn.get("nodes") or []:
+                a = _activity_from_node(n, kind)
+                if not a:
+                    continue
+                if since and a.timestamp and a.timestamp < since:
+                    reached_older = True
+                    continue
+                out.append(a)
+            page = conn.get("pageInfo") or {}
+            if reached_older or not page.get("hasNextPage") or not page.get("endCursor"):
+                break
+            after = page["endCursor"]
+        return out
+
     async def introspect_review_fields(self) -> list[str]:
         """Diagnostics: list query fields that look review/activity related, if Plex allows it."""
         data = await self._graphql("{ __schema { queryType { fields { name args { name } } } } }")
@@ -290,6 +414,25 @@ class PlexClient:
                 args = ", ".join(a["name"] for a in f.get("args") or [])
                 hits.append(f"{name}({args})")
         return hits
+
+
+def _activity_from_node(n: dict, kind: str) -> PlexActivity | None:
+    item = n.get("metadataItem") or {}
+    plex_id = str(item.get("id") or "")
+    guid = item.get("guid") or ""
+    if not plex_id and guid.startswith("plex://movie/"):
+        plex_id = guid[len("plex://movie/"):]
+    if not plex_id or not n.get("id"):
+        return None
+    rating = n.get("rating", n.get("reviewRating"))
+    message = (n.get("message") or "").strip()
+    return PlexActivity(
+        activity_id=str(n["id"]), kind="review" if message else kind,
+        date=n.get("updatedAt") or n.get("date") or "", plex_id=plex_id,
+        title=item.get("title"), year=item.get("year"), media_type=item.get("type"),
+        message=message, has_spoilers=bool(n.get("hasSpoilers")),
+        rating=float(rating) if isinstance(rating, (int, float)) else None,
+    )
 
 
 def _find_review_nodes(data: Any) -> list[dict]:

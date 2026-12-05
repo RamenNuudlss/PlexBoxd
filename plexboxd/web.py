@@ -189,7 +189,14 @@ async def save_settings(request: Request):
         "sync_ratings": form.get("sync_ratings") == "1",
         "sync_reviews": form.get("sync_reviews") == "1",
         "sync_rewatches": form.get("sync_rewatches") == "1",
+        "review_scan": form.get("review_scan") == "1",
+        "rating_scan": form.get("rating_scan") == "1",
     }
+    rsf = form.get("review_scan_from")
+    try:
+        changes["review_scan_from"] = int(datetime.strptime(str(rsf), "%Y-%m-%d").timestamp()) if rsf else None
+    except ValueError:
+        pass
     for key, lo in (("grace_minutes", 0), ("poll_seconds", 30), ("late_review_days", 0), ("plex_account_id", 1)):
         try:
             changes[key] = max(lo, int(form.get(key, "")))
@@ -466,10 +473,13 @@ async def run_doctor() -> list[tuple[str, bool | None, str]]:
             except Exception as e:
                 report.append(("Plex server", False, str(e)))
             try:
-                fields = await plex.introspect_review_fields()
-                report.append(("Plex reviews API fields", None, "\n".join(fields) or "No review/activity fields listed."))
+                acts = await plex.my_activities("review", S.db.get("plex_user_id"), max_pages=2)
+                newest = f'; newest: {acts[0].title} ({acts[0].date[:10]})' if acts else ""
+                report.append(("Plex review scan (your profile)", True,
+                               f"Read {len(acts)}{'+' if len(acts) >= 100 else ''} review(s) from your Plex profile{newest}. "
+                               f"Scan is {'on' if S.db.settings()['review_scan'] else 'off'} in Settings."))
             except Exception as e:
-                report.append(("Plex reviews API fields", None, f"Introspection not available: {e}"))
+                report.append(("Plex review scan (your profile)", False, str(e)))
             if recent_plex_id:
                 try:
                     rv = await plex.my_review(recent_plex_id, S.db.get("plex_user_id"), S.db.get("plex_username"))
