@@ -90,7 +90,7 @@ cp .env.example .env
 Open `.env` and fill it in:
 
 ```ini
-FLARESOLVERR_URL=http://127.0.0.1:8191      # the Cloudflare solver the compose file starts
+FLARESOLVERR_URL=http://127.0.0.1:8191      # your FlareSolverr/Byparr, or the bundled one
 TZ=America/New_York                         # so diary dates match the day you watched
 UI_PASSWORD=                                # optional: password-protect the dashboard
 ```
@@ -190,7 +190,7 @@ Without a solver, pasted cookies often work for a while (your browser's `cf_clea
 | Variable | Required | Description |
 |---|---|---|
 | `LETTERBOXD_MODE` | | `auto` (default), `web` or `api`. Auto means API mode if credentials are set, otherwise web mode. |
-| `FLARESOLVERR_URL` | Web mode | A FlareSolverr-compatible solver, e.g. `http://127.0.0.1:8191` (the one the compose file starts) |
+| `FLARESOLVERR_URL` | Web mode | A FlareSolverr-compatible solver, e.g. `http://192.168.1.50:8191` for one you already run, or `http://127.0.0.1:8191` for the bundled one |
 | `LETTERBOXD_VIA_SOLVER` | | `challenge` (default): solver only when challenged. `all`: every Letterboxd request through the solver's browser |
 | `LETTERBOXD_PROXY` | | Send Letterboxd requests through a proxy: `http://user:pass@host:port` or `socks5://...` |
 | `LETTERBOXD_USERNAME` / `LETTERBOXD_PASSWORD` | | Web mode: sign in again automatically when the session expires (not for 2FA accounts) |
