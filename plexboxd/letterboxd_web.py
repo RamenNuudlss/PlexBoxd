@@ -112,7 +112,7 @@ def parse_film_page(html: str, url: str) -> Film | None:
     if not film_id:
         # the share box / canonical short link: https://boxd.it/<lid>
         m = re.search(r'boxd\.it/([A-Za-z0-9]+)', html)
-        if m and not m.group(1).isdigit():
+        if m:
             film_id = m.group(1)
     if not film_id:
         m = re.search(r"viewingable\.uid\s*=\s*'film:(\d+)'", html)
@@ -512,7 +512,9 @@ class LetterboxdWebClient:
         return best
 
     async def _lid_for(self, film: Film) -> str:
-        """The film's short LID. Films cached by an older Plexboxd carry the numeric id; re-resolve those."""
+        """The film's short LID. Films cached by an older Plexboxd carry the numeric film id instead; a real
+        LID can be all digits too (Point Break is "2958"), so a digit-only id is simply re-read from the
+        film page, and whatever LID the page states wins."""
         if film.film_id and not str(film.film_id).isdigit():
             return str(film.film_id)
         fresh = None
@@ -520,9 +522,9 @@ class LetterboxdWebClient:
             r = await self._request("GET", f"/film/{film.slug}/", check_signed_in=False)
             if r.status_code < 400:
                 fresh = parse_film_page(r.text, str(r.url))
-        if (not fresh or str(fresh.film_id).isdigit()) and film.tmdb_id:
+        if not fresh and film.tmdb_id:
             fresh = await self.resolve_film(film.tmdb_id, None)
-        if not fresh or str(fresh.film_id).isdigit():
+        if not fresh:
             raise LetterboxdError(f"Couldn't find the Letterboxd id for {film.name or film.slug}; retry later.")
         film.film_id = fresh.film_id
         return fresh.film_id
@@ -550,10 +552,7 @@ class LetterboxdWebClient:
         if Letterboxd rejects it, the watch keeps its 'add the review by hand' note."""
         if not (film_id and watched):
             raise LetterboxdError("Can't update this entry: its film id or watch date isn't on file.")
-        lid = str(film_id)
-        if lid.isdigit():
-            raise LetterboxdError("This entry was logged by an older Plexboxd; update the review on Letterboxd by hand.")
-        body = build_log_entry(lid=lid, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+        body = build_log_entry(lid=str(film_id), watched=watched, rating10=rating10, review=review, spoilers=spoilers,
                                rewatch=rewatch)
         await self._api("PATCH", f"/api/v0/production-log-entries/{entry_id}", body)
 
