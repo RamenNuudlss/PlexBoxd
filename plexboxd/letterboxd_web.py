@@ -110,6 +110,11 @@ def parse_film_page(html: str, url: str) -> Film | None:
             if um:
                 film_id = um.group(1)
     if not film_id:
+        # the share box / canonical short link: https://boxd.it/<lid>
+        m = re.search(r'boxd\.it/([A-Za-z0-9]+)', html)
+        if m and not m.group(1).isdigit():
+            film_id = m.group(1)
+    if not film_id:
         m = re.search(r"viewingable\.uid\s*=\s*'film:(\d+)'", html)
         if m:
             film_id = m.group(1)

@@ -495,6 +495,7 @@ def test_parse_film_page_and_rss():
     f = parse_film_page(FILM_HTML, "https://letterboxd.com/film/fight-club/")
     assert (f.film_id, f.slug, f.name, f.year, f.tmdb_id) == ("2a9q", "fight-club", "Fight Club", 1999, "550")
     assert parse_film_page(OLD_FILM_HTML, "https://letterboxd.com/film/fight-club/").film_id == "2651"
+    assert parse_film_page('<a href="https://boxd.it/2aWK">share</a>', "https://letterboxd.com/film/x/").film_id == "2aWK"
     only_script = "<script>data.viewingable.uid = 'film:77';</script>"
     assert parse_film_page(only_script, "https://letterboxd.com/film/x/").film_id == "77"
     assert parse_film_page("<html>nothing</html>", "https://letterboxd.com/film/x/") is None
