@@ -51,33 +51,51 @@ query PlexboxdReviews($metadataID: ID!, $first: PaginationInt!) {
 # Everything you've reviewed (or rated) on Plex, from your community profile. Used for the
 # "log Plex reviews even without a Plex watch" scan. The feed mixes several node types, hence
 # the inline fragments. Override at /data/plex_review_scan_query.graphql if Plex changes it.
-DEFAULT_REVIEW_SCAN_QUERY = """
-query PlexboxdMyReviews($uuid: ID!, $first: PaginationInt!, $after: String) {
-  user(id: $uuid) {
-    reviews(first: $first, after: $after) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
+ITEM = "metadataItem { id title year type guid }"
+DEFAULT_REVIEW_SCAN_QUERY = f"""
+query PlexboxdMyReviews($uuid: ID!, $first: PaginationInt!, $after: String) {{
+  user(id: $uuid) {{
+    reviews(first: $first, after: $after) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
         __typename
-        ... on ActivityReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
-        ... on ActivityWatchReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
-        ... on ActivityRating { id date rating metadataItem { id title year type guid } }
-        ... on ActivityWatchRating { id date rating metadataItem { id title year type guid } }
-      }
-    }
-  }
-}
+        ... on ActivityReview {{ id date message reviewRating: rating hasSpoilers updatedAt {ITEM} }}
+        ... on ActivityWatchReview {{ id date message watchReviewRating: rating hasSpoilers updatedAt {ITEM} }}
+        ... on ActivityRating {{ id date starRating: rating {ITEM} }}
+        ... on ActivityWatchRating {{ id date watchStarRating: rating {ITEM} }}
+      }}
+    }}
+  }}
+}}
 """.strip()
 
-# Same, for star ratings given without a review (ratingsV2 on the profile).
-DEFAULT_RATING_SCAN_QUERY = DEFAULT_REVIEW_SCAN_QUERY.replace("PlexboxdMyReviews", "PlexboxdMyRatings") \
-    .replace("reviews(first: $first, after: $after)", "ratingsV2(first: $first, after: $after)")
-
-# Fallback if one of the *Watch* fragments turns out not to carry those fields.
-LEAN_SCAN_FRAGMENTS = """
+# Fallback if one of the *Watch* types turns out not to carry those fields.
+LEAN_REVIEW_SCAN_QUERY = f"""
+query PlexboxdMyReviews($uuid: ID!, $first: PaginationInt!, $after: String) {{
+  user(id: $uuid) {{
+    reviews(first: $first, after: $after) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
         __typename
-        ... on ActivityReview { id date message rating hasSpoilers updatedAt metadataItem { id title year type guid } }
-        ... on ActivityRating { id date rating metadataItem { id title year type guid } }
-"""
+        ... on ActivityReview {{ id date message reviewRating: rating hasSpoilers updatedAt {ITEM} }}
+        ... on ActivityRating {{ id date starRating: rating {ITEM} }}
+      }}
+    }}
+  }}
+}}
+""".strip()
+
+# Star ratings given without a review: ratingsV2 returns plain ActivityRating nodes.
+DEFAULT_RATING_SCAN_QUERY = f"""
+query PlexboxdMyRatings($uuid: ID!, $first: PaginationInt!, $after: String) {{
+  user(id: $uuid) {{
+    ratingsV2(first: $first, after: $after) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ __typename id date rating {ITEM} }}
+    }}
+  }}
+}}
+""".strip()
 
 METADATA_PROVIDER = "https://metadata.provider.plex.tv"
 
@@ -365,10 +383,9 @@ class PlexClient:
         override = self.data_dir / f"plex_{kind}_scan_query.graphql"
         if override.exists():
             return [override.read_text(encoding="utf-8").strip()]
-        full = DEFAULT_REVIEW_SCAN_QUERY if kind == "review" else DEFAULT_RATING_SCAN_QUERY
-        lean_nodes = "nodes {" + LEAN_SCAN_FRAGMENTS + "      }"
-        lean = full[:full.index("nodes {")] + lean_nodes + full[full.index("      }\n    }\n  }\n}"):]
-        return [full, lean]
+        if kind == "review":
+            return [DEFAULT_REVIEW_SCAN_QUERY, LEAN_REVIEW_SCAN_QUERY]
+        return [DEFAULT_RATING_SCAN_QUERY]
 
     async def my_activities(self, kind: str, user_uuid: str, *, since: int | None = None,
                             page_size: int = 50, max_pages: int = 200) -> list[PlexActivity]:
@@ -429,7 +446,8 @@ def _activity_from_node(n: dict, kind: str) -> PlexActivity | None:
         plex_id = guid[len("plex://movie/"):]
     if not plex_id or not n.get("id"):
         return None
-    rating = n.get("rating", n.get("reviewRating"))
+    rating = next((n[k] for k in ("reviewRating", "watchReviewRating", "starRating", "watchStarRating", "rating")
+                   if n.get(k) is not None), None)
     message = (n.get("message") or "").strip()
     return PlexActivity(
         activity_id=str(n["id"]), kind="review" if message else kind,
