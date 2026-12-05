@@ -840,3 +840,19 @@ def test_review_scan_update_failure_is_skipped_not_retried(setup):
     run(eng.poll_once())
     w = db.recent_watches()[0]
     assert w["status"] == "skipped" and "couldn't add your Plex review" in w["error"] and lb.created == []
+
+
+def test_dedupe_review_sourced_rows(tmp_path):
+    db = DB(tmp_path / "d.db")
+    now = int(time.time())
+    db.add_watch(history_key="review:1", rating_key="plex:abc", title="X", year=1, viewed_at=now, due_at=now, plex_guid="abc")
+    db.add_watch(history_key="rating:1", rating_key="plex:abc", title="X", year=1, viewed_at=now, due_at=now, plex_guid="abc")
+    db.add_watch(history_key="review:2", rating_key="plex:def", title="Y", year=1, viewed_at=now, due_at=now, plex_guid="def")
+    db.add_watch(history_key="100:5", rating_key="100", title="Z", year=1, viewed_at=now, due_at=now, plex_guid="abc")
+    second = [w for w in db.recent_watches() if w["history_key"] == "rating:1"][0]
+    db.update_watch(second["id"], status="synced")
+    assert db.dedupe_review_sourced() == 1
+    rows = {w["history_key"]: w["status"] for w in db.recent_watches()}
+    assert rows["rating:1"] == "synced" and rows["review:1"] == "skipped"   # the synced one wins
+    assert rows["review:2"] == "waiting" and rows["100:5"] == "waiting"      # untouched
+    assert db.dedupe_review_sourced() == 0

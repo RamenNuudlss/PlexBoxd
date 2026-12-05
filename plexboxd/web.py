@@ -62,6 +62,9 @@ S = State()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     S.db = DB(os.path.join(DATA_DIR, "plexboxd.db"))
+    cleaned = S.db.dedupe_review_sourced()
+    if cleaned:
+        log.info("Marked %d duplicate review-scan entries as skipped", cleaned)
     if not S.db.get("plex_client_id"):
         S.db.set("plex_client_id", str(uuid.uuid4()))
     if letterboxd_mode() == "api":

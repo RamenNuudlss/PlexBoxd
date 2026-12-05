@@ -129,6 +129,28 @@ class DB:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def dedupe_review_sourced(self) -> int:
+        """Entries from the Plex review scan are keyed one per Plex film. An early version keyed them
+        per feed, so a star-only rating could appear twice; keep the best row (synced > preview >
+        waiting, then oldest) and mark the rest skipped."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, plex_guid, status FROM watches WHERE rating_key LIKE 'plex:%' AND status<>'skipped' "
+                "ORDER BY plex_guid, CASE status WHEN 'synced' THEN 0 WHEN 'preview' THEN 1 ELSE 2 END, id"
+            ).fetchall()
+            seen: set[str] = set()
+            dupes: list[int] = []
+            for r in rows:
+                if r["plex_guid"] in seen:
+                    dupes.append(r["id"])
+                else:
+                    seen.add(r["plex_guid"])
+            for wid in dupes:
+                self._conn.execute("UPDATE watches SET status='skipped', error=? WHERE id=?",
+                                   ("Duplicate of another entry for this film from the Plex review scan.", wid))
+            self._conn.commit()
+        return len(dupes)
+
     def watch_for_plex_item(self, plex_id: str, exclude_review_sourced: bool = True) -> dict | None:
         """A live (not skipped) entry for this Plex film, if we already have one."""
         with self._lock:
