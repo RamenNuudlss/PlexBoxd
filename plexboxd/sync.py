@@ -184,10 +184,11 @@ class SyncEngine:
                     continue  # a bare rating, and you didn't ask for those
                 if not a.message and a.rating in (None, 0):
                     continue
-                if self.db.watch_for_plex_item(a.plex_id):
-                    continue  # a Plex watch already covers this film; late-review pickup handles the text
+                if self.db.watch_for_plex_item(a.plex_id, exclude_review_sourced=False):
+                    continue  # a watch (or an earlier scan) already covers this film
                 ts = a.timestamp or int(time.time())
-                if self.db.add_watch(history_key=f"{kind}:{a.activity_id}", rating_key=f"plex:{a.plex_id}",
+                # One key per Plex activity, whichever feed it came from: a bare rating shows up in both.
+                if self.db.add_watch(history_key=f"plex-activity:{a.activity_id}", rating_key=f"plex:{a.plex_id}",
                                      title=a.title, year=a.year, viewed_at=ts, due_at=int(time.time()),
                                      plex_guid=a.plex_id, review=a.message or None,
                                      spoilers=int(a.has_spoilers),
@@ -291,9 +292,17 @@ class SyncEngine:
                 if settings["preview_mode"] and not force_post:
                     self.db.update_watch(w["id"], status="preview", error=None)
                     return self.db.watch(w["id"])
-                await self.lb.update_entry(existing.entry_id, rating10=rating, review=review_text, spoilers=spoilers,
-                                           film_id=film.film_id, watched=existing.watched_date,
-                                           rewatch=existing.rewatch)
+                try:
+                    await self.lb.update_entry(existing.entry_id, rating10=rating, review=review_text,
+                                               spoilers=spoilers, film_id=film.film_id,
+                                               watched=existing.watched_date, rewatch=existing.rewatch)
+                except (NotSignedIn, NotConfigured, Blocked):
+                    raise
+                except LetterboxdError as e:
+                    self.db.update_watch(w["id"], status="skipped",
+                                         error=f"Already in your Letterboxd diary ({existing.watched_date}); couldn't "
+                                               f"add your Plex review to that entry: {e}")
+                    return self.db.watch(w["id"])
                 self.db.update_watch(w["id"], status="synced", synced_at=int(time.time()),
                                      review_synced=int(bool(review_text)), rating_synced=rating, error=None,
                                      viewed_at=int(datetime.combine(existing.watched_date, datetime.min.time()).timestamp()))

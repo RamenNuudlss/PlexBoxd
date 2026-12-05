@@ -9,7 +9,7 @@ import pytest
 
 from plexboxd import ui
 from plexboxd.db import DB
-from plexboxd.letterboxd import (DiaryEntry, Film, LetterboxdClient, NotConfigured, NotSignedIn,
+from plexboxd.letterboxd import (DiaryEntry, Film, LetterboxdClient, LetterboxdError, NotConfigured, NotSignedIn,
                                  build_creation_request, build_update_request, entry_from_api, film_from_api,
                                  to_letterboxd_rating)
 from plexboxd.plex import PlexError, PlexReview, _find_review_nodes, parse_guids, plex_rating_to_letterboxd
@@ -803,3 +803,31 @@ def test_review_scan_from_date_filters(setup):
     db.set("plex_user_id", "uuid1")
     plex.activities = {"review": [_review("old", "abc", "Fight Club", "2025-01-01T00:00:00.000Z")]}
     assert run(eng.poll_once())["new"] == 0
+
+
+def test_review_scan_bare_rating_in_both_feeds_logged_once(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True, rating_scan=True)
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    bare = _review("r9", "abc", "Fight Club", "2026-11-20T18:00:00.000Z", message="", rating=10.0, kind="rating")
+    plex.activities = {"review": [bare], "rating": [bare]}
+    plex.provider["abc"] = {"title": "Fight Club", "year": 1999, "guid": "plex://movie/abc", "Guid": [{"id": "tmdb://550"}]}
+    assert run(eng.poll_once())["new"] == 1 and len(lb.created) == 1
+
+
+def test_review_scan_update_failure_is_skipped_not_retried(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False, review_scan=True)
+    start(db)
+    db.set("plex_user_id", "uuid1")
+    plex.activities = {"review": [_review("r1", "abc", "Fight Club", "2026-11-20T18:00:00.000Z")]}
+    plex.provider["abc"] = {"title": "Fight Club", "year": 1999, "guid": "plex://movie/abc", "Guid": [{"id": "tmdb://550"}]}
+    lb.feed = [DiaryEntry("LE1", "2b8a", date(2026, 10, 2), False)]
+
+    async def boom(entry_id, **kw):
+        raise LetterboxdError("HTTP 403")
+    lb.update_entry = boom
+    run(eng.poll_once())
+    w = db.recent_watches()[0]
+    assert w["status"] == "skipped" and "couldn't add your Plex review" in w["error"] and lb.created == []
