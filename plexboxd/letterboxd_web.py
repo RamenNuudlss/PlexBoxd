@@ -162,8 +162,11 @@ def parse_rss(xml_text: str) -> list[DiaryEntry]:
 
 def build_diary_form(*, film_id: str, watched: date, rating10: int | None, review: str | None,
                      spoilers: bool, rewatch: bool, viewing_id: str | None = None) -> dict[str, str]:
+    # Field names as of Dec 2025: the film is identified by viewingableUid ("film:<id>"), not filmId.
+    uid = str(film_id) if str(film_id).startswith("film:") else f"film:{film_id}"
     form = {
-        "filmId": str(film_id),
+        "viewingableUid": uid,
+        "viewingableType": "film",
         "specifiedDate": "true",
         "viewingDateStr": watched.isoformat(),
         "rewatch": "true" if rewatch else "false",

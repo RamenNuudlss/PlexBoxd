@@ -506,8 +506,9 @@ def test_parse_film_page_and_rss():
 def test_diary_form():
     form = build_diary_form(film_id="2651", watched=date(2026, 12, 4), rating10=9, review="Great.", spoilers=True,
                             rewatch=False, viewing_id="910")
-    assert form == {"filmId": "2651", "specifiedDate": "true", "viewingDateStr": "2026-12-04", "rewatch": "false",
-                    "viewingId": "910", "rating": "9", "review": "Great.", "containsSpoilers": "true"}
+    assert form == {"viewingableUid": "film:2651", "viewingableType": "film", "specifiedDate": "true",
+                    "viewingDateStr": "2026-12-04", "rewatch": "false", "viewingId": "910", "rating": "9",
+                    "review": "Great.", "containsSpoilers": "true"}
     bare = build_diary_form(film_id="1", watched=date(2026, 1, 1), rating10=None, review=None, spoilers=False, rewatch=True)
     assert "rating" not in bare and "review" not in bare and bare["rewatch"] == "true"
 
@@ -600,7 +601,7 @@ def test_web_client_cookie_signin_solver_and_logging():
     vid = run(lb.create_entry(member_id="ramen", film=film, watched=date(2026, 11, 4), rating10=9,
                               review="Great.", spoilers=False, rewatch=True))
     assert vid == "910"  # looked up in the RSS feed afterwards
-    assert site.posts[-1]["filmId"] == "2651" and site.posts[-1]["rating"] == "9" and site.posts[-1]["rewatch"] == "true"
+    assert site.posts[-1]["viewingableUid"] == "film:2651" and site.posts[-1]["rating"] == "9" and site.posts[-1]["rewatch"] == "true"
     run(lb.update_entry("910", rating10=8, review="Edited.", spoilers=True, film_id="2651", watched=date(2026, 11, 4)))
     assert site.posts[-1]["viewingId"] == "910" and site.posts[-1]["containsSpoilers"] == "true"
     assert site.solver_calls == 1  # the clearance kept working; no second solve
