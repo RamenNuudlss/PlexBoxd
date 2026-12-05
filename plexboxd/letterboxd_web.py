@@ -23,6 +23,7 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from html import unescape
 from datetime import date
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -87,22 +88,51 @@ def slug_from_url(url: str) -> str | None:
 
 
 def parse_film_page(html: str, url: str) -> Film | None:
-    """Pull the numeric film id (and name/year) out of a letterboxd.com/film/<slug>/ page."""
-    m = re.search(r'data-film-id="(\d+)"', html or "")
-    if not m:
+    """Pull the numeric film id (and name/year) out of a letterboxd.com/film/<slug>/ page.
+
+    The current site exposes it as "film:<id>" in a few places:
+      <meta name="production:identifier" content="{&quot;lid&quot;:&quot;2a9q&quot;,&quot;uid&quot;:&quot;film:51568&quot;,...}">
+      data.viewingable.uid = 'film:51568';        (window.__BXD_DATA script)
+      data-production-uid="film:51568"            (backdrop wrapper)
+    Older layouts used data-film-id="51568" on the poster.
+    """
+    html = html or ""
+    film_id = None
+    m = re.search(r'<meta\s+name="production:identifier"\s+content="([^"]*)"', html)
+    if m:
+        ident = unescape(m.group(1))
+        um = re.search(r'"uid"\s*:\s*"film:(\d+)"', ident)
+        if um:
+            film_id = um.group(1)
+    if not film_id:
+        m = re.search(r"viewingable\.uid\s*=\s*'film:(\d+)'", html)
+        if m:
+            film_id = m.group(1)
+    if not film_id:
+        m = re.search(r'data-production-uid="film:(\d+)"', html)
+        if m:
+            film_id = m.group(1)
+    if not film_id:
+        m = re.search(r'data-film-id="(\d+)"', html)
+        if m:
+            film_id = m.group(1)
+    if not film_id:
         return None
     slug = slug_from_url(url)
+    og_url = re.search(r'<meta\s+property="og:url"\s+content="([^"]*)"', html)
+    if not slug and og_url:
+        slug = slug_from_url(og_url.group(1))
     name = year = None
     og = re.search(r'<meta\s+property="og:title"\s+content="([^"]*)"', html)
     if og:
-        title = og.group(1).strip()
+        title = unescape(og.group(1)).strip()
         ym = re.match(r"^(.*)\s\((\d{4})\)$", title)
         if ym:
             name, year = ym.group(1), int(ym.group(2))
         else:
             name = title
     tm = re.search(r'themoviedb\.org/movie/(\d+)', html)
-    return Film(film_id=m.group(1), slug=slug, url=f"{BASE}/film/{slug}/" if slug else url,
+    return Film(film_id=film_id, slug=slug, url=f"{BASE}/film/{slug}/" if slug else url,
                 name=name, year=year, tmdb_id=tm.group(1) if tm else None)
 
 
@@ -395,7 +425,10 @@ class LetterboxdWebClient:
                 if tmdb_id and not film.tmdb_id:
                     film.tmdb_id = str(tmdb_id)
                 return film
-            log.warning("No film id found on %s (site layout changed?)", r.url)
+            # The page exists but we can't read its id: that's a Plexboxd problem, not a missing film,
+            # so fail the watch (retryable) instead of skipping it as "no match".
+            raise LetterboxdError(f"Found {r.url} but couldn't read the film id from the page "
+                                  "(letterboxd.com changed its layout?). Please open an issue.")
         return None
 
     async def diary(self, member_id: str | None = None, per_page: int = 50) -> list[DiaryEntry]:

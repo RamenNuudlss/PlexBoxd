@@ -467,9 +467,14 @@ from plexboxd import solver as solver_mod
 from plexboxd.letterboxd_web import (LetterboxdWebClient, build_diary_form, parse_cookie_header, parse_film_page,
                                      parse_rss)
 
-FILM_HTML = ('<html><head><meta property="og:title" content="Fight Club (1999)"></head><body>'
-             '<div id="poster" class="film-poster" data-film-id="2651" data-film-slug="fight-club"></div>'
+FILM_HTML = ('<html><head><meta name="production:identifier" content="{&quot;lid&quot;:&quot;2a9q&quot;,&quot;uid&quot;:'
+             '&quot;film:2651&quot;,&quot;type&quot;:&quot;film&quot;}"><meta property="og:url" content="https://letterboxd.com/film/fight-club/">'
+             '<meta property="og:title" content="Fight Club (1999)"></head><body>'
+             '<script>(function(data){data.viewingable.uid = \'film:2651\';})(window.__BXD_DATA)</script>'
+             '<div class="backdrop-wrapper" data-production-uid="film:2651"></div>'
              '<a href="https://www.themoviedb.org/movie/550/">TMDB</a></body></html>')
+OLD_FILM_HTML = ('<html><head><meta property="og:title" content="Fight Club (1999)"></head><body>'
+                 '<div id="poster" class="film-poster" data-film-id="2651" data-film-slug="fight-club"></div></body></html>')
 
 RSS = """<?xml version="1.0"?><rss xmlns:letterboxd="https://letterboxd.com" xmlns:tmdb="https://themoviedb.org">
 <channel><item><title>Fight Club, 1999 - ★★★★½</title><guid isPermaLink="false">letterboxd-watch-910</guid>
@@ -489,6 +494,9 @@ def test_parse_cookie_header_formats():
 def test_parse_film_page_and_rss():
     f = parse_film_page(FILM_HTML, "https://letterboxd.com/film/fight-club/")
     assert (f.film_id, f.slug, f.name, f.year, f.tmdb_id) == ("2651", "fight-club", "Fight Club", 1999, "550")
+    assert parse_film_page(OLD_FILM_HTML, "https://letterboxd.com/film/fight-club/").film_id == "2651"
+    only_script = "<script>data.viewingable.uid = 'film:77';</script>"
+    assert parse_film_page(only_script, "https://letterboxd.com/film/x/").film_id == "77"
     assert parse_film_page("<html>nothing</html>", "https://letterboxd.com/film/x/") is None
     entries = parse_rss(RSS)
     assert [(e.entry_id, e.tmdb_id, e.rewatch, e.watched_date) for e in entries] == \
