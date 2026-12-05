@@ -382,9 +382,15 @@ class LetterboxdWebClient:
 
     async def _post_form(self, path: str, form: dict[str, str]) -> dict:
         form = {"__csrf": await self._csrf(), **form}
+        log.info("POST %s fields=%s", path, {k: (v if k not in ("review", "__csrf") else f"<{len(v)} chars>")
+                                              for k, v in form.items()})
         r = await self._request("POST", path, data=form)
+        ctype = r.headers.get("content-type", "?")
+        log.info("POST %s -> HTTP %s, final URL %s, %s, %d bytes, redirects=%d", path, r.status_code, r.url, ctype,
+                 len(r.content or b""), len(r.history))
         if r.status_code >= 400:
-            raise LetterboxdError(f"letterboxd.com answered HTTP {r.status_code} to {path}: {(r.text or '')[:200]}")
+            raise LetterboxdError(f"letterboxd.com answered HTTP {r.status_code} to {path} (final URL {r.url}, "
+                                  f"{ctype}): {(r.text or '')[:200]}")
         data = _json_or_none(r)
         if data is None:
             raise LetterboxdError(f"letterboxd.com didn't answer {path} with JSON; the site may have changed.")
