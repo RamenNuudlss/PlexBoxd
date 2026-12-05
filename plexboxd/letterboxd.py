@@ -1,11 +1,11 @@
-"""Letterboxd side: the official Letterboxd API, and nothing else.
+"""Letterboxd side, *API mode*: the official Letterboxd API.
 
-Plexboxd never scrapes letterboxd.com, drives a browser, or reuses browser cookies.
 You sign in on Letterboxd's own page (OAuth 2.0 authorization code flow) and Plexboxd
-stores only the access/refresh tokens it is given.
+stores only the access/refresh tokens it is given. Each user needs their own API client
+ID and secret, granted by Letterboxd (api@letterboxd.com).
 
 API reference: https://api-docs.letterboxd.com/
-Each user needs their own API client ID and secret, granted by Letterboxd.
+Without API credentials Plexboxd uses web mode instead: see letterboxd_web.py.
 """
 
 from __future__ import annotations
@@ -43,19 +43,26 @@ class NotConfigured(LetterboxdError):
 
 @dataclass
 class Film:
-    film_id: str            # Letterboxd LID
+    film_id: str            # Letterboxd LID (API mode) or numeric film id (web mode)
     slug: str | None
     url: str
     name: str | None = None
     year: int | None = None
+    tmdb_id: str | None = None
 
 
 @dataclass
 class DiaryEntry:
     entry_id: str | None
-    film_id: str | None     # Letterboxd LID
+    film_id: str | None     # Letterboxd LID (API mode); None in web mode, which matches on tmdb_id
     watched_date: date | None
     rewatch: bool
+    tmdb_id: str | None = None
+
+    def same_film(self, film: Film) -> bool:
+        if self.film_id and self.film_id == str(film.film_id):
+            return True
+        return bool(self.tmdb_id and film.tmdb_id and str(self.tmdb_id) == str(film.tmdb_id))
 
 
 # ---- pure helpers (unit tested) -------------------------------------------------
@@ -81,7 +88,12 @@ def film_from_api(item: dict) -> Film:
     link = link or item.get("link")
     slug = slug_from_link(link)
     url = link or (f"https://letterboxd.com/film/{slug}/" if slug else f"https://boxd.it/{item['id']}")
-    return Film(film_id=str(item["id"]), slug=slug, url=url, name=item.get("name"), year=item.get("releaseYear"))
+    tmdb = None
+    for lk in item.get("links") or []:
+        if lk.get("type") == "tmdb" and lk.get("url"):
+            tmdb = lk["url"].rstrip("/").rsplit("/", 1)[-1] or None
+    return Film(film_id=str(item["id"]), slug=slug, url=url, name=item.get("name"), year=item.get("releaseYear"),
+                tmdb_id=tmdb)
 
 
 def entry_from_api(item: dict) -> DiaryEntry:
@@ -142,6 +154,8 @@ class LetterboxdClient:
 
     async def close(self) -> None:
         await self._http.aclose()
+
+    mode = "api"
 
     @property
     def configured(self) -> bool:
@@ -284,7 +298,8 @@ class LetterboxdClient:
             return None
 
     async def update_entry(self, entry_id: str, *, rating10: int | None, review: str | None,
-                           spoilers: bool) -> None:
+                           spoilers: bool, **_ignored: Any) -> None:
+        """Extra keyword arguments (film id, date, rewatch) are only needed by the web client."""
         body = build_update_request(rating10=rating10, review=review, spoilers=spoilers)
         if body:
             await self._call("PATCH", f"/log-entry/{entry_id}", json=body)

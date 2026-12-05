@@ -19,7 +19,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from . import ui
 from .db import DB
 from .letterboxd import LetterboxdClient, LetterboxdError
+from .letterboxd_web import LetterboxdWebClient
 from .plex import PlexClient
+from .solver import Blocked, SolverError, make_solver
 from .sync import SyncEngine
 
 log = logging.getLogger("plexboxd.web")
@@ -31,11 +33,25 @@ LB_CLIENT_SECRET = os.environ.get("LETTERBOXD_CLIENT_SECRET", "").strip()
 # The address you open the dashboard at, e.g. http://192.168.1.50:8977. Used to build the
 # Letterboxd sign-in redirect URL; if unset, it's taken from the address in your browser.
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+# How to talk to Letterboxd: "api" (official API, needs your own credentials), "web" (no API:
+# sign in like a browser, usually with a Cloudflare solver), or "auto" (api if credentials are set).
+LB_MODE = os.environ.get("LETTERBOXD_MODE", "auto").strip().lower()
+FLARESOLVERR_URL = os.environ.get("FLARESOLVERR_URL", "").strip()
+LB_VIA_SOLVER = os.environ.get("LETTERBOXD_VIA_SOLVER", "challenge").strip().lower()
+LB_PROXY = os.environ.get("LETTERBOXD_PROXY", "").strip()
+LB_USERNAME = os.environ.get("LETTERBOXD_USERNAME", "").strip()
+LB_PASSWORD = os.environ.get("LETTERBOXD_PASSWORD", "")
+
+
+def letterboxd_mode() -> str:
+    if LB_MODE in ("api", "web"):
+        return LB_MODE
+    return "api" if (LB_CLIENT_ID and LB_CLIENT_SECRET) else "web"
 
 
 class State:
     db: DB
-    lb: LetterboxdClient
+    lb: LetterboxdClient | LetterboxdWebClient
     engine: SyncEngine
     task: asyncio.Task | None = None
 
@@ -48,9 +64,16 @@ async def lifespan(app: FastAPI):
     S.db = DB(os.path.join(DATA_DIR, "plexboxd.db"))
     if not S.db.get("plex_client_id"):
         S.db.set("plex_client_id", str(uuid.uuid4()))
-    S.lb = LetterboxdClient(LB_CLIENT_ID, LB_CLIENT_SECRET,
-                            load_tokens=lambda: S.db.get("lb_tokens"),
-                            save_tokens=_save_lb_tokens)
+    if letterboxd_mode() == "api":
+        S.lb = LetterboxdClient(LB_CLIENT_ID, LB_CLIENT_SECRET,
+                                load_tokens=lambda: S.db.get("lb_tokens"),
+                                save_tokens=_save_lb_tokens)
+    else:
+        S.lb = LetterboxdWebClient(load_state=lambda: S.db.get("lb_web_session"),
+                                   save_state=_save_lb_web_session, solver=make_solver(FLARESOLVERR_URL),
+                                   via_solver=LB_VIA_SOLVER, proxy=LB_PROXY or None,
+                                   login_username=LB_USERNAME, login_password=LB_PASSWORD)
+        log.info("Letterboxd web mode (no API). Solver: %s", FLARESOLVERR_URL or "none configured")
     S.engine = SyncEngine(S.db, S.lb, DATA_DIR)
     if os.environ.get("PLEXBOXD_NO_LOOP") != "1":
         S.task = asyncio.create_task(S.engine.run_forever())
@@ -65,6 +88,13 @@ def _save_lb_tokens(tokens: dict | None) -> None:
         S.db.set("lb_tokens", tokens)
     else:
         S.db.delete("lb_tokens")
+
+
+def _save_lb_web_session(state: dict | None) -> None:
+    if state:
+        S.db.set("lb_web_session", state)
+    else:
+        S.db.delete("lb_web_session")
 
 
 app = FastAPI(title="Plexboxd", lifespan=lifespan)
@@ -111,6 +141,11 @@ def context(request: Request) -> dict:
         "plex_status": db.get("plex_status"),
         "lb_username": db.get("lb_username") if S.lb.signed_in() else None,
         "lb_configured": S.lb.configured,
+        "lb_mode": S.lb.mode,
+        "solver_url": FLARESOLVERR_URL,
+        "solver_via": LB_VIA_SOLVER,
+        "solver_at": (db.get("lb_web_session") or {}).get("solved_at") if S.lb.mode == "web" else None,
+        "lb_env_login": bool(LB_USERNAME and LB_PASSWORD),
         "lb_redirect_hint": (PUBLIC_URL or "http://<your-server-ip>:8977") + "/letterboxd/callback",
         "lb_status": db.get("lb_status"),
         "review_api_status": db.get("review_api_status"),
@@ -298,6 +333,8 @@ def lb_redirect_uri(request: Request) -> str:
 
 @app.post("/letterboxd/start")
 async def lb_start(request: Request):
+    if S.lb.mode == "web":
+        return go("/letterboxd/connect")
     if not S.lb.configured:
         return go("/", "Add your own LETTERBOXD_CLIENT_ID and LETTERBOXD_CLIENT_SECRET to your .env file "
                        "and restart the container first.", "bad")
@@ -338,6 +375,55 @@ async def lb_logout():
     for key in ("lb_username", "lb_member_id", "lb_status"):
         S.db.delete(key)
     return go("/", "Signed out of Letterboxd. Watches will wait until you sign in again.")
+
+
+# ---- Letterboxd sign-in (web mode: cookies or password, no API) ---------------------------
+
+def _web_client() -> LetterboxdWebClient | None:
+    return S.lb if isinstance(S.lb, LetterboxdWebClient) else None
+
+
+def _finish_web_signin(me: dict) -> RedirectResponse:
+    S.db.set("lb_member_id", me["id"])
+    S.db.set("lb_username", me["username"])
+    S.db.set("lb_status", {"ok": True, "message": "Connected", "at": int(time.time())})
+    S.engine.wake()
+    return go("/", f"Signed in to Letterboxd as @{me['username']}.")
+
+
+@app.get("/letterboxd/connect", response_class=HTMLResponse)
+async def lb_connect_page(request: Request):
+    return ui.connect_letterboxd_page(context(request))
+
+
+@app.post("/letterboxd/cookies")
+async def lb_cookies(cookies: str = Form(""), username: str = Form("")):
+    lb = _web_client()
+    if not lb:
+        return go("/", "Plexboxd is in API mode; use 'Sign in with Letterboxd'.", "bad")
+    try:
+        me = await lb.sign_in_with_cookies(cookies, username)
+    except (LetterboxdError, SolverError) as e:
+        lb.sign_out()
+        return go("/letterboxd/connect", str(e), "bad")
+    except Exception as e:
+        lb.sign_out()
+        return go("/letterboxd/connect", f"Letterboxd sign-in failed: {type(e).__name__}: {e}", "bad")
+    return _finish_web_signin(me)
+
+
+@app.post("/letterboxd/password")
+async def lb_password(username: str = Form(""), password: str = Form("")):
+    lb = _web_client()
+    if not lb:
+        return go("/", "Plexboxd is in API mode; use 'Sign in with Letterboxd'.", "bad")
+    try:
+        me = await lb.sign_in_with_password(username, password)
+    except (LetterboxdError, SolverError) as e:
+        return go("/letterboxd/connect", str(e), "bad")
+    except Exception as e:
+        return go("/letterboxd/connect", f"Letterboxd sign-in failed: {type(e).__name__}: {e}", "bad")
+    return _finish_web_signin(me)
 
 
 # ---- diagnostics -------------------------------------------------------------------
@@ -388,15 +474,35 @@ async def run_doctor() -> list[tuple[str, bool | None, str]]:
     finally:
         await plex.close()
 
-    if not S.lb.configured:
-        report.append(("Letterboxd API credentials", False,
-                       "LETTERBOXD_CLIENT_ID / LETTERBOXD_CLIENT_SECRET aren't set. Request your own API access from "
-                       "Letterboxd (api@letterboxd.com) and add them to your .env file."))
-        return report
-    report.append(("Letterboxd API credentials", True, f"Client ID {S.lb.client_id[:6]}... is set"))
-    if not S.lb.signed_in():
-        report.append(("Letterboxd sign-in", False, "Not signed in. Use 'Sign in with Letterboxd' on the dashboard."))
-        return report
+    if S.lb.mode == "web":
+        lb = S.lb
+        report.append(("Letterboxd mode", None, "Web mode: no API. Plexboxd signs in to letterboxd.com like a browser."))
+        if FLARESOLVERR_URL:
+            try:
+                sol = await lb.solver.get("https://letterboxd.com/")
+                report.append(("Cloudflare solver", True,
+                               f"{FLARESOLVERR_URL} opened letterboxd.com (HTTP {sol.status}); cookies: "
+                               f"{', '.join(sorted(sol.cookies)) or 'none'}; mode: {LB_VIA_SOLVER}"))
+            except Exception as e:
+                report.append(("Cloudflare solver", False, f"{FLARESOLVERR_URL}: {type(e).__name__}: {e}"))
+        else:
+            report.append(("Cloudflare solver", None, "FLARESOLVERR_URL isn't set. Direct requests may be challenged "
+                                                      "by Cloudflare; password sign-in will not work without a solver."))
+        if LB_PROXY:
+            report.append(("Letterboxd proxy", None, f"Requests go through {LB_PROXY.split('@')[-1]}"))
+        if not lb.signed_in():
+            report.append(("Letterboxd sign-in", False, "Not signed in. Paste your cookies or sign in on the dashboard."))
+            return report
+    else:
+        if not S.lb.configured:
+            report.append(("Letterboxd API credentials", False,
+                           "LETTERBOXD_CLIENT_ID / LETTERBOXD_CLIENT_SECRET aren't set. Either request your own API "
+                           "access from Letterboxd (api@letterboxd.com) or set LETTERBOXD_MODE=web."))
+            return report
+        report.append(("Letterboxd API credentials", True, f"Client ID {S.lb.client_id[:6]}... is set"))
+        if not S.lb.signed_in():
+            report.append(("Letterboxd sign-in", False, "Not signed in. Use 'Sign in with Letterboxd' on the dashboard."))
+            return report
     try:
         me = await S.lb.me()
         report.append(("Letterboxd sign-in", True, f"Signed in as @{me['username']} (member {me['id']})"))

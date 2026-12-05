@@ -1,0 +1,477 @@
+"""Letterboxd side, *web mode*: no API access needed.
+
+Plexboxd talks to letterboxd.com the way your browser does, signed in as you:
+
+  - sign in with your browser's letterboxd.com cookies (pasted into the dashboard), or with
+    your username and password (sent straight to letterboxd.com's own sign-in form);
+  - finds a film's numeric id from letterboxd.com/tmdb/<id>/ (or /imdb/<id>/);
+  - reads your diary from your public RSS feed, letterboxd.com/<you>/rss/;
+  - logs and updates diary entries through the site's diary form, POST /s/save-diary-entry.
+
+These are the site's internal pages and forms, not a supported API: Letterboxd can change
+them at any time, and using them is on you. Cloudflare sits in front of the site, so a
+solver (see solver.py / FLARESOLVERR_URL) is normally needed too.
+
+Stored state (one JSON blob, saved through the callbacks you pass in):
+  {"cookies": {name: value}, "user_agent": str, "username": str, "solved_at": int}
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import date
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import __version__
+from .letterboxd import DiaryEntry, Film, LetterboxdError, NotSignedIn
+from .solver import Blocked, FlareSolverr, NoSolver, SolverError, extract_json_from_html, looks_like_challenge
+
+log = logging.getLogger("plexboxd.letterboxd.web")
+
+BASE = "https://letterboxd.com"
+DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+CSRF_COOKIE = "com.xk72.webparts.csrf"
+SIGNED_IN_AS_COOKIE = "letterboxd.signed.in.as"
+SESSION_COOKIES = ("letterboxd.user.CURRENT", SIGNED_IN_AS_COOKIE)
+RSS_NS = {"letterboxd": "https://letterboxd.com", "tmdb": "https://themoviedb.org"}
+
+StateLoader = Callable[[], dict | None]
+StateSaver = Callable[[dict | None], None]
+
+
+class NotConfigured(LetterboxdError):
+    """Kept for symmetry with the API client; web mode has nothing to configure."""
+
+
+# ---- pure helpers (unit tested) -------------------------------------------------
+
+def parse_cookie_header(text: str) -> dict[str, str]:
+    """'a=1; b=2' (as copied from the browser's Cookie header) -> {'a': '1', 'b': '2'}.
+
+    Also accepts one cookie per line, and a Netscape cookies.txt export.
+    """
+    out: dict[str, str] = {}
+    text = (text or "").strip()
+    if not text:
+        return out
+    if text.startswith("Cookie:"):
+        text = text[len("Cookie:"):]
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:  # cookies.txt: domain, flag, path, secure, expiry, name, value
+            out[parts[5].strip()] = parts[6].strip()
+            continue
+        for piece in line.split(";"):
+            if "=" in piece:
+                k, v = piece.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k:
+                    out[k] = v
+    return out
+
+
+def slug_from_url(url: str) -> str | None:
+    m = re.search(r"/film/([^/?#]+)/?", url or "")
+    return m.group(1) if m else None
+
+
+def parse_film_page(html: str, url: str) -> Film | None:
+    """Pull the numeric film id (and name/year) out of a letterboxd.com/film/<slug>/ page."""
+    m = re.search(r'data-film-id="(\d+)"', html or "")
+    if not m:
+        return None
+    slug = slug_from_url(url)
+    name = year = None
+    og = re.search(r'<meta\s+property="og:title"\s+content="([^"]*)"', html)
+    if og:
+        title = og.group(1).strip()
+        ym = re.match(r"^(.*)\s\((\d{4})\)$", title)
+        if ym:
+            name, year = ym.group(1), int(ym.group(2))
+        else:
+            name = title
+    tm = re.search(r'themoviedb\.org/movie/(\d+)', html)
+    return Film(film_id=m.group(1), slug=slug, url=f"{BASE}/film/{slug}/" if slug else url,
+                name=name, year=year, tmdb_id=tm.group(1) if tm else None)
+
+
+def parse_rss(xml_text: str) -> list[DiaryEntry]:
+    """Diary entries from letterboxd.com/<user>/rss/ (newest first, ~50 entries)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise LetterboxdError(f"Couldn't read your Letterboxd RSS feed: {e}")
+    entries: list[DiaryEntry] = []
+    for item in root.iter("item"):
+        watched = item.findtext("letterboxd:watchedDate", namespaces=RSS_NS)
+        if not watched:
+            continue  # lists and other non-diary items
+        try:
+            d = date.fromisoformat(watched.strip()[:10])
+        except ValueError:
+            continue
+        guid = (item.findtext("guid") or "").strip()
+        gm = re.search(r"(\d+)\s*$", guid)
+        rewatch = (item.findtext("letterboxd:rewatch", namespaces=RSS_NS) or "").strip().lower() == "yes"
+        tmdb = (item.findtext("tmdb:movieId", namespaces=RSS_NS) or "").strip() or None
+        entries.append(DiaryEntry(entry_id=gm.group(1) if gm else None, film_id=None, watched_date=d,
+                                  rewatch=rewatch, tmdb_id=tmdb))
+    return entries
+
+
+def build_diary_form(*, film_id: str, watched: date, rating10: int | None, review: str | None,
+                     spoilers: bool, rewatch: bool, viewing_id: str | None = None) -> dict[str, str]:
+    form = {
+        "filmId": str(film_id),
+        "specifiedDate": "true",
+        "viewingDateStr": watched.isoformat(),
+        "rewatch": "true" if rewatch else "false",
+    }
+    if viewing_id:
+        form["viewingId"] = str(viewing_id)
+    if rating10:
+        form["rating"] = str(max(1, min(10, int(rating10))))
+    if review:
+        form["review"] = review
+        form["containsSpoilers"] = "true" if spoilers else "false"
+    return form
+
+
+def username_from_cookies(cookies: dict[str, str]) -> str | None:
+    u = (cookies.get(SIGNED_IN_AS_COOKIE) or "").strip().strip('"')
+    return u or None
+
+
+# ---- client ------------------------------------------------------------------------------
+
+class LetterboxdWebClient:
+    mode = "web"
+
+    def __init__(self, load_state: StateLoader, save_state: StateSaver, solver: FlareSolverr | NoSolver,
+                 *, via_solver: str = "challenge", proxy: str | None = None, timeout: float = 30.0,
+                 login_username: str | None = None, login_password: str | None = None,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        self._load = load_state
+        self._save = save_state
+        self.solver = solver
+        self.via_solver = "all" if via_solver == "all" else "challenge"
+        self._login = (login_username or "", login_password or "")
+        self._http = httpx.AsyncClient(timeout=timeout, transport=transport, follow_redirects=False,
+                                       proxy=proxy or None)
+
+    async def close(self) -> None:
+        await self._http.aclose()
+        await self.solver.close()
+
+    # ---- state -----------------------------------------------------------------------
+    @property
+    def configured(self) -> bool:
+        return True  # nothing to configure: no API keys in web mode
+
+    def _state(self) -> dict:
+        return dict(self._load() or {})
+
+    def _cookies(self) -> dict[str, str]:
+        return dict(self._state().get("cookies") or {})
+
+    def _user_agent(self) -> str:
+        return self._state().get("user_agent") or DEFAULT_UA
+
+    def _update(self, *, cookies: dict[str, str] | None = None, **fields: Any) -> None:
+        st = self._state()
+        if cookies:
+            merged = dict(st.get("cookies") or {})
+            merged.update({k: v for k, v in cookies.items() if v is not None})
+            st["cookies"] = merged
+        st.update(fields)
+        self._save(st)
+
+    def signed_in(self) -> bool:
+        c = self._cookies()
+        return any(c.get(k) for k in SESSION_COOKIES)
+
+    def sign_out(self) -> None:
+        self._save(None)
+
+    @property
+    def username(self) -> str | None:
+        return self._state().get("username") or username_from_cookies(self._cookies())
+
+    @property
+    def solver_configured(self) -> bool:
+        return self.solver.configured
+
+    # ---- signing in --------------------------------------------------------------------
+    async def sign_in_with_cookies(self, cookie_text: str, username: str | None = None) -> dict:
+        cookies = parse_cookie_header(cookie_text)
+        if not any(cookies.get(k) for k in SESSION_COOKIES):
+            raise NotSignedIn("Those cookies don't include a Letterboxd sign-in. Copy the whole Cookie header "
+                              f"from a request to letterboxd.com while signed in (it should contain {SESSION_COOKIES[0]}).")
+        self._save({"cookies": cookies, "user_agent": self._user_agent(),
+                    "username": (username or "").strip().lstrip("@") or username_from_cookies(cookies)})
+        return await self.me()
+
+    async def sign_in_with_password(self, username: str, password: str) -> dict:
+        """Post to letterboxd.com's own sign-in form. The password is used once and never stored."""
+        username = username.strip().lstrip("@")
+        if not (username and password):
+            raise NotSignedIn("Enter your Letterboxd username and password.")
+        self._save({"cookies": {}, "user_agent": self._user_agent(), "username": username})
+        if self.solver.configured:
+            await self._solve(f"{BASE}/sign-in/")  # the sign-in page is always challenged
+        csrf = await self._csrf()
+        r = await self._request("POST", "/user/login.do",
+                                data={"__csrf": csrf, "username": username, "password": password, "remember": "true"},
+                                check_signed_in=False)
+        data = _json_or_none(r)
+        ok = bool(data and str(data.get("result", "")).lower() in ("success", "true"))
+        if not ok or not self.signed_in():
+            self._save(None)
+            msg = ", ".join(str(m) for m in (data or {}).get("messages") or []) or f"HTTP {r.status_code}"
+            raise NotSignedIn(f"Letterboxd didn't accept the sign-in ({msg}). If you use two-factor sign-in, "
+                              "paste your browser cookies instead.")
+        self._update(username=username)
+        return await self.me()
+
+    async def _auto_relogin(self) -> bool:
+        u, p = self._login
+        if not (u and p):
+            return False
+        try:
+            await self.sign_in_with_password(u, p)
+            return True
+        except LetterboxdError as e:
+            log.warning("Automatic Letterboxd re-sign-in failed: %s", e)
+            return False
+
+    # ---- low-level requests ----------------------------------------------------------
+    async def _solve(self, url: str) -> None:
+        """Ask the solver to pass the Cloudflare challenge and keep the cookies + User-Agent it got."""
+        sol = await self.solver.get(url, cookies=self._cookies())
+        self._update(cookies=sol.cookies, user_agent=sol.user_agent or self._user_agent(),
+                     solved_at=int(time.time()))
+        log.info("Cloudflare challenge passed; got %d cookie(s)", len(sol.cookies))
+
+    def _headers(self, post: bool) -> dict[str, str]:
+        # Cookies are sent as one explicit header (we keep the jar ourselves, in the database).
+        h = {"User-Agent": self._user_agent(), "Referer": f"{BASE}/",
+             "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+             "Accept-Language": "en-US,en;q=0.9",
+             "Cookie": "; ".join(f"{k}={v}" for k, v in self._cookies().items())}
+        if post:
+            h.update({"Origin": BASE, "X-Requested-With": "XMLHttpRequest"})
+        return h
+
+    async def _request(self, method: str, path: str, *, data: dict | None = None, check_signed_in: bool = True,
+                       _retry: bool = True) -> httpx.Response:
+        url = path if path.startswith("http") else f"{BASE}{path}"
+        if self.via_solver == "all":
+            r = await self._via_solver(method, url, data)
+        else:
+            r = await self._fetch(method, url, data)
+            if looks_like_challenge(r.status_code, r.headers, r.text):
+                if not _retry:
+                    raise Blocked("Cloudflare is still challenging requests after the solver ran. Try "
+                                  "LETTERBOXD_VIA_SOLVER=all, or check that Plexboxd and the solver share the "
+                                  "same public IP address.")
+                await self._solve(url if method == "GET" else f"{BASE}/")
+                return await self._request(method, path, data=data, check_signed_in=check_signed_in, _retry=False)
+        if check_signed_in and self._looks_signed_out(r):
+            if _retry and await self._auto_relogin():
+                return await self._request(method, path, data=data, check_signed_in=check_signed_in, _retry=False)
+            raise NotSignedIn("Your Letterboxd session has expired. Sign in to Letterboxd again from the dashboard.")
+        return r
+
+    async def _fetch(self, method: str, url: str, data: dict | None) -> httpx.Response:
+        """One request, following redirects by hand so every hop carries our cookie jar and User-Agent
+        (httpx drops a hand-made Cookie header on redirects)."""
+        history: list[httpx.Response] = []
+        for _ in range(8):
+            try:
+                r = await self._http.request(method, url, data=data, headers=self._headers(post=method != "GET"))
+            except httpx.HTTPError as e:
+                raise LetterboxdError(f"Couldn't reach letterboxd.com: {e}") from e
+            new_cookies = _set_cookies(r)
+            if new_cookies:
+                self._update(cookies=new_cookies)
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                history.append(r)
+                url = str(r.url.join(r.headers["location"]))
+                if r.status_code in (301, 302, 303):
+                    method, data = "GET", None
+                continue
+            r.history = history
+            return r
+        raise LetterboxdError("letterboxd.com redirected too many times.")
+
+    async def _via_solver(self, method: str, url: str, data: dict | None) -> httpx.Response:
+        try:
+            sol = (await self.solver.post(url, data or {}, cookies=self._cookies()) if method != "GET"
+                   else await self.solver.get(url, cookies=self._cookies()))
+        except SolverError:
+            raise
+        self._update(cookies=sol.cookies, user_agent=sol.user_agent or self._user_agent(), solved_at=int(time.time()))
+        body = sol.html
+        if method != "GET" or "/rss/" in url:
+            body = extract_json_from_html(body) if "<pre" in body[:2000].lower() else body
+        return httpx.Response(sol.status, text=body, request=httpx.Request(method, sol.url or url))
+
+    def _looks_signed_out(self, r: httpx.Response) -> bool:
+        if r.status_code in (401,):
+            return True
+        final = str(r.url or "")
+        if "/sign-in" in final or "/user/login" in final:
+            return True
+        if not self.signed_in():
+            return True
+        return False
+
+    async def _csrf(self) -> str:
+        token = self._cookies().get(CSRF_COOKIE)
+        if not token:
+            await self._request("GET", "/", check_signed_in=False)
+            token = self._cookies().get(CSRF_COOKIE)
+        if not token:
+            raise LetterboxdError("letterboxd.com didn't hand out a CSRF token; the site may have changed, or "
+                                  "Cloudflare is blocking the request.")
+        return token
+
+    async def _post_form(self, path: str, form: dict[str, str]) -> dict:
+        form = {"__csrf": await self._csrf(), **form}
+        r = await self._request("POST", path, data=form)
+        if r.status_code >= 400:
+            raise LetterboxdError(f"letterboxd.com answered HTTP {r.status_code} to {path}: {(r.text or '')[:200]}")
+        data = _json_or_none(r)
+        if data is None:
+            raise LetterboxdError(f"letterboxd.com didn't answer {path} with JSON; the site may have changed.")
+        result = data.get("result")
+        if result in (False, "error", "failure") or (data.get("messages") and not result):
+            msgs = ", ".join(str(m) for m in data.get("messages") or []) or json.dumps(data)[:200]
+            raise LetterboxdError(f"Letterboxd refused the diary entry: {msgs}")
+        return data
+
+    # ---- the interface the sync engine uses (same as LetterboxdClient) ------------------
+    async def me(self) -> dict:
+        """Check the session really works and return {'id': username, 'username': username}."""
+        if not self.signed_in():
+            raise NotSignedIn("Not signed in to Letterboxd.")
+        r = await self._request("GET", "/settings/")
+        username = self.username
+        text = r.text or ""
+        if r.status_code != 200 or "/settings" not in str(r.url):
+            raise NotSignedIn("letterboxd.com doesn't recognise this session. Sign in again.")
+        if not username:
+            m = re.search(r'name="username"\s+[^>]*value="([^"]+)"', text) or \
+                re.search(r'data-person="([^"]+)"', text)
+            username = m.group(1) if m else None
+        if not username:
+            raise NotSignedIn("Couldn't work out your Letterboxd username from the session. Enter it when you "
+                              "paste your cookies.")
+        if username.lower() not in text.lower():
+            raise NotSignedIn("letterboxd.com doesn't recognise this session. Sign in again.")
+        self._update(username=username)
+        return {"id": username, "username": username, "displayName": username}
+
+    async def resolve_film(self, tmdb_id: str | None, imdb_id: str | None) -> Film | None:
+        for path in ([f"/tmdb/{tmdb_id}/"] if tmdb_id else []) + ([f"/imdb/{imdb_id}/"] if imdb_id else []):
+            r = await self._request("GET", path, check_signed_in=False)
+            if r.status_code == 404:
+                continue
+            if r.status_code >= 400:
+                raise LetterboxdError(f"letterboxd.com answered HTTP {r.status_code} for {path}.")
+            film = parse_film_page(r.text, str(r.url))
+            if film:
+                if tmdb_id and not film.tmdb_id:
+                    film.tmdb_id = str(tmdb_id)
+                return film
+            log.warning("No film id found on %s (site layout changed?)", r.url)
+        return None
+
+    async def diary(self, member_id: str | None = None, per_page: int = 50) -> list[DiaryEntry]:
+        username = member_id or self.username
+        if not username:
+            raise NotSignedIn("No Letterboxd username on file.")
+        r = await self._request("GET", f"/{username}/rss/", check_signed_in=False)
+        if r.status_code >= 400:
+            raise LetterboxdError(f"Couldn't read letterboxd.com/{username}/rss/ (HTTP {r.status_code}).")
+        return parse_rss(r.text)[:per_page]
+
+    async def find_entry(self, member_id: str | None, film: Film | str, watched: date) -> str | None:
+        """The diary entry id for this film on this date, from your RSS feed (newest ~50 entries)."""
+        tmdb = film.tmdb_id if isinstance(film, Film) else None
+        if not tmdb:
+            return None
+        best = None
+        for e in await self.diary(member_id):
+            if e.tmdb_id == str(tmdb):
+                if e.watched_date == watched:
+                    return e.entry_id
+                best = best or e.entry_id
+        return best
+
+    async def create_entry(self, *, member_id: str | None, film: Film, watched: date, rating10: int | None,
+                           review: str | None, spoilers: bool, rewatch: bool) -> str | None:
+        data = await self._post_form("/s/save-diary-entry", build_diary_form(
+            film_id=film.film_id, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+            rewatch=rewatch))
+        viewing_id = _viewing_id_from(data)
+        if viewing_id:
+            return viewing_id
+        try:
+            return await self.find_entry(member_id, film, watched)
+        except LetterboxdError as e:
+            log.warning("Logged %s but couldn't look up the new entry id: %s", film.name, e)
+            return None
+
+    async def update_entry(self, entry_id: str, *, rating10: int | None, review: str | None, spoilers: bool,
+                           film_id: str | None = None, watched: date | None = None, rewatch: bool = False,
+                           **_ignored: Any) -> None:
+        """The diary form always saves the whole entry, so the film, date and rewatch flag are needed too."""
+        if not (film_id and watched):
+            raise LetterboxdError("Can't update this entry: its film id or watch date isn't on file.")
+        await self._post_form("/s/save-diary-entry", build_diary_form(
+            film_id=film_id, watched=watched, rating10=rating10, review=review, spoilers=spoilers,
+            rewatch=rewatch, viewing_id=entry_id))
+
+
+def _set_cookies(r: httpx.Response) -> dict[str, str]:
+    """Cookies set by one response (name -> value)."""
+    out: dict[str, str] = {}
+    for raw in r.headers.get_list("set-cookie"):
+        first = raw.split(";", 1)[0]
+        if "=" in first:
+            k, v = first.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _json_or_none(r: httpx.Response) -> dict | None:
+    text = (r.text or "").strip()
+    if text.startswith("<") and "<pre" in text[:2000].lower():
+        text = extract_json_from_html(text).strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _viewing_id_from(data: dict) -> str | None:
+    for key in ("viewingId", "id", "logEntryId", "diaryEntryId"):
+        v = data.get(key)
+        if v and str(v).isdigit():
+            return str(v)
+    return None

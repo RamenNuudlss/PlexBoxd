@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <img alt="Letterboxd: official API only" src="https://img.shields.io/badge/Letterboxd-official%20API%20only-3ecf8e?style=flat-square">
-  <img alt="Bring your own Letterboxd API access" src="https://img.shields.io/badge/API%20access-bring%20your%20own-6aa9ff?style=flat-square">
+  <img alt="No Letterboxd API needed" src="https://img.shields.io/badge/Letterboxd%20API-not%20required-3ecf8e?style=flat-square">
+  <img alt="Official API optional" src="https://img.shields.io/badge/official%20API-optional-6aa9ff?style=flat-square">
   <img alt="Self-hosted with Docker" src="https://img.shields.io/badge/self--hosted-Docker-2496ed?style=flat-square&logo=docker&logoColor=white">
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-3776ab?style=flat-square&logo=python&logoColor=white">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-e5a00d?style=flat-square">
@@ -25,12 +25,12 @@
 ---
 
 > [!IMPORTANT]
-> **Plexboxd uses the official Letterboxd API, and nothing else.**
-> It doesn't scrape letterboxd.com, drive a browser, reuse browser cookies, or get around any of Letterboxd's protections. There's no browser inside the container at all. Every request to Letterboxd goes through [their API](https://api-docs.letterboxd.com/) with your permission via Letterboxd's own sign-in.
+> **Plexboxd works without Letterboxd API access.** Letterboxd's API is granted case by case and most people never get a key, so by default Plexboxd runs in **web mode**: it signs in to letterboxd.com as you (your browser cookies, or your username and password) and uses the site's own diary form, the same one your browser submits. letterboxd.com is behind Cloudflare, so web mode comes with a **Cloudflare solver** ([FlareSolverr](https://github.com/FlareSolverr/FlareSolverr), started by the compose file; any compatible service works) that passes the challenge and hands Plexboxd the cookies to get through.
+>
+> If Letterboxd *has* given you API credentials, put them in `.env` and Plexboxd uses the official API instead. See [Letterboxd: web mode or API mode](#letterboxd-web-mode-or-api-mode).
 
 > [!WARNING]
-> **You need your own Letterboxd API access to use Plexboxd.**
-> Letterboxd's API isn't open to everyone: access is granted case by case. Plexboxd does **not** come with shared credentials, so each person who runs it has to request their own from Letterboxd. Approval is entirely up to Letterboxd and can take a while. See [Getting your own Letterboxd API access](#getting-your-own-letterboxd-api-access).
+> **Web mode is unofficial.** It uses letterboxd.com's internal pages and forms, which Letterboxd can change or block at any time, and it goes around a protection Letterboxd put in front of its site. It acts only on your own account, from your own hardware, logging what you watched, but whether that's OK with [Letterboxd's terms](https://letterboxd.com/legal/terms-of-use/) is between you and Letterboxd. Use it for yourself, keep the request rate low (the defaults are a handful of requests per film), and don't be surprised if it needs a fix after a site update.
 
 ## Features
 
@@ -57,22 +57,22 @@ flowchart LR
     C --> D["Match the film on Letterboxd<br/>by TMDB / IMDb ID"]
     D --> E{"Already in<br/>your diary?"}
     E -- yes --> F["Skip"]
-    E -- no --> G["📔 Log diary entry<br/>via the Letterboxd API"]
+    E -- no --> G["📔 Log diary entry<br/>(site's diary form, or the API)"]
     G -. "review added later" .-> H["Update the entry"]
 ```
 
 1. **Watch.** Plexboxd checks your Plex server's watch history every few minutes and picks up movies played on your account. TV episodes are ignored, since Letterboxd is for films.
 2. **Wait.** It gives you a grace period after the movie ends (60 minutes by default), so you can rate or review it on Plex first.
 3. **Gather.** It reads your star rating from your Plex server and your written review from Plex's reviews service.
-4. **Match.** It finds the film on Letterboxd by its TMDB ID (falling back to IMDb), so titles never need to match exactly.
-5. **Log.** If the film isn't already in your diary for that day, it creates a diary entry through the official Letterboxd API. If you review the film later, it updates that entry.
+4. **Match.** It finds the film on Letterboxd by its TMDB ID (falling back to IMDb), so titles never need to match exactly. In web mode that's the `letterboxd.com/tmdb/<id>/` page; in API mode, the API's film lookup.
+5. **Log.** If the film isn't already in your diary for that day (web mode reads your public RSS feed; API mode, your log entries), it creates a diary entry. If you review the film later, it updates that entry.
 
 ## Quick start
 
 **You'll need:**
 - A Plex Media Server you own. No Plex Pass is required.
 - Docker and Docker Compose: a NAS (Synology, UGREEN, Unraid, TrueNAS…), a home server, or any always-on machine.
-- **Your own** Letterboxd API client ID and secret, requested from Letterboxd ([how](#getting-your-own-letterboxd-api-access)). Plexboxd won't work without them.
+- A Letterboxd account. No API access needed (if you have it, see [API mode](#letterboxd-web-mode-or-api-mode)).
 
 **1. Get the code**
 
@@ -90,14 +90,12 @@ cp .env.example .env
 Open `.env` and fill it in:
 
 ```ini
-LETTERBOXD_CLIENT_ID=your-client-id         # your own, from Letterboxd
-LETTERBOXD_CLIENT_SECRET=your-client-secret
-PUBLIC_URL=http://192.168.1.50:8977         # the address you'll open the dashboard at
+FLARESOLVERR_URL=http://127.0.0.1:8191      # the Cloudflare solver the compose file starts
 TZ=America/New_York                         # so diary dates match the day you watched
 UI_PASSWORD=                                # optional: password-protect the dashboard
 ```
 
-`PUBLIC_URL` matters: after you sign in, Letterboxd sends you back to `PUBLIC_URL/letterboxd/callback`, so that exact address has to be the redirect URL registered with your Letterboxd API access.
+That's enough for web mode. The other variables in `.env.example` are optional (proxy, automatic re-sign-in, API mode); they're explained in [Configuration](#configuration).
 
 **3. Start it**
 
@@ -105,13 +103,13 @@ UI_PASSWORD=                                # optional: password-protect the das
 docker compose up -d --build
 ```
 
-It's a small Python image with no browser inside, so it builds in under a minute.
+This starts two containers: `plexboxd` (a small Python image, builds in under a minute) and `flaresolverr` (a headless browser the solver uses; first pull is a few hundred MB). Plexboxd runs on the host network, so it reaches the solver at `127.0.0.1:8191`.
 
 **4. Open the dashboard** at your `PUBLIC_URL` and:
 
 1. Click **Sign in with Plex**. You approve access on plex.tv, and Plexboxd never sees your Plex password.
 2. Choose your Plex server.
-3. Click **Sign in with Letterboxd**. You approve access on Letterboxd's own page, and Plexboxd never sees your Letterboxd password.
+3. **Connect Letterboxd.** Either paste your browser's letterboxd.com cookies (recommended: works with two-factor sign-in, and nothing but the cookies is ever sent anywhere), or enter your username and password, which Plexboxd sends once to letterboxd.com's own sign-in form and doesn't store. See [Signing in to Letterboxd](#signing-in-to-letterboxd-web-mode).
 4. Watch a movie. 🍿
 
 **Updating later**
@@ -134,7 +132,36 @@ Everything happens at `http://<your-server-ip>:8977`:
 - **Recent watches.** Every movie with its watch date, rating, review, rewatch and spoiler tags, and its status (Waiting, Ready, Logged, Skipped or Failed). Each row has **Post**, **Skip** and **Retry** buttons and a link to the film on Letterboxd.
 - **Check now.** Look at Plex right away instead of waiting for the next check.
 - **Settings.** Everything in the table below.
-- **Diagnostics.** Live checks against Plex and Letterboxd with your sign-ins, for when something isn't syncing.
+- **Diagnostics.** Live checks against Plex, Letterboxd and the Cloudflare solver with your sign-ins, for when something isn't syncing.
+
+## Letterboxd: web mode or API mode
+
+| | Web mode (default) | API mode |
+|---|---|---|
+| Needs | A Letterboxd account, plus the Cloudflare solver | Your own API client ID and secret from Letterboxd |
+| How it signs in | Your browser cookies, or username + password sent to letterboxd.com's sign-in form | Letterboxd's OAuth sign-in page |
+| How it logs | The site's own diary form (`/s/save-diary-entry`) | The official API |
+| Duplicate / rewatch check | Your public RSS feed (last ~50 entries) | Your log entries via the API |
+| Official? | No. Can break when the site changes | Yes |
+
+Plexboxd picks the mode by itself (`LETTERBOXD_MODE=auto`): API mode if `LETTERBOXD_CLIENT_ID` and `LETTERBOXD_CLIENT_SECRET` are set, web mode otherwise. Force one with `LETTERBOXD_MODE=web` or `api`. Switching modes keeps your watch history; sign in to Letterboxd again afterwards.
+
+### Signing in to Letterboxd (web mode)
+
+**Option A: paste your cookies (recommended).** In your browser, signed in to letterboxd.com: open DevTools → Network, reload the page, click the first request to `letterboxd.com`, and copy the whole `Cookie` request header into the dashboard. A Netscape `cookies.txt` export works too. Treat the cookies like a password: anyone with them is signed in as you. Plexboxd keeps them in `./data` and sends them only to letterboxd.com.
+
+**Option B: username and password.** Plexboxd sends them once to letterboxd.com's own sign-in form and keeps only the session cookies it gets back. The sign-in page is always behind a Cloudflare challenge, so this needs the solver. It doesn't work for accounts with two-factor sign-in; use cookies for those. To have Plexboxd sign in again by itself when a session expires, set `LETTERBOXD_USERNAME` and `LETTERBOXD_PASSWORD` in `.env`.
+
+### The Cloudflare solver
+
+letterboxd.com is behind Cloudflare, which challenges requests that don't come from a real browser. A solver is a separate service that opens the page in a headless browser, passes the challenge, and hands back the resulting cookies (`cf_clearance` and friends) and the browser's User-Agent. Plexboxd then makes its own requests with those, and asks the solver again when Cloudflare stops accepting them.
+
+- The compose file starts **FlareSolverr**. Any service that speaks the FlareSolverr API works: [Byparr](https://github.com/ThePhaseless/Byparr) is a drop-in replacement if FlareSolverr stops passing the challenge. Point `FLARESOLVERR_URL` at it.
+- Cloudflare ties the clearance to the IP address it was issued for, so run the solver on the same machine or network as Plexboxd (the compose file does).
+- `LETTERBOXD_VIA_SOLVER=challenge` (default) uses the solver only when challenged. If Cloudflare keeps challenging direct requests anyway, set `LETTERBOXD_VIA_SOLVER=all` to send every Letterboxd request through the solver's browser. Slower, but it's the real thing.
+- If your server's IP is blocked outright, `LETTERBOXD_PROXY` sends Letterboxd requests through an HTTP or SOCKS proxy (for example a residential one). The solver then needs the same proxy (see its own docs).
+
+Without a solver, pasted cookies often work for a while (your browser's `cf_clearance` cookie is in them) and then stop; the dashboard tells you when a request was blocked, and held watches are retried every 30 minutes.
 
 ## Configuration
 
@@ -156,9 +183,13 @@ Everything happens at `http://<your-server-ip>:8977`:
 
 | Variable | Required | Description |
 |---|---|---|
-| `LETTERBOXD_CLIENT_ID` | ✅ | Your own Letterboxd API client ID ([request it](#getting-your-own-letterboxd-api-access)) |
-| `LETTERBOXD_CLIENT_SECRET` | ✅ | Your own Letterboxd API client secret |
-| `PUBLIC_URL` | ✅ | The address you open the dashboard at, e.g. `http://192.168.1.50:8977`. Letterboxd's sign-in returns to `PUBLIC_URL/letterboxd/callback`. |
+| `LETTERBOXD_MODE` | | `auto` (default), `web` or `api`. Auto means API mode if credentials are set, otherwise web mode. |
+| `FLARESOLVERR_URL` | Web mode | A FlareSolverr-compatible solver, e.g. `http://127.0.0.1:8191` (the one the compose file starts) |
+| `LETTERBOXD_VIA_SOLVER` | | `challenge` (default): solver only when challenged. `all`: every Letterboxd request through the solver's browser |
+| `LETTERBOXD_PROXY` | | Send Letterboxd requests through a proxy: `http://user:pass@host:port` or `socks5://...` |
+| `LETTERBOXD_USERNAME` / `LETTERBOXD_PASSWORD` | | Web mode: sign in again automatically when the session expires (not for 2FA accounts) |
+| `LETTERBOXD_CLIENT_ID` / `LETTERBOXD_CLIENT_SECRET` | API mode | Your own Letterboxd API credentials ([getting them](#getting-your-own-letterboxd-api-access)) |
+| `PUBLIC_URL` | API mode | The address you open the dashboard at, e.g. `http://192.168.1.50:8977`. Letterboxd's OAuth sign-in returns to `PUBLIC_URL/letterboxd/callback`. |
 | `TZ` | Recommended | Your time zone, e.g. `America/New_York`, so diary dates match the day you watched |
 | `UI_PASSWORD` | | Password for the dashboard (any username works) |
 | `PORT` | | Dashboard port (default `8977`) |
@@ -166,14 +197,14 @@ Everything happens at `http://<your-server-ip>:8977`:
 
 ## Getting your own Letterboxd API access
 
-Letterboxd's API isn't universal or self-serve. Access is granted case by case, and **every Plexboxd user needs their own**. There are no shared keys in this project, and there never will be: credentials are issued to the person Letterboxd approved.
+You don't need this for web mode. If you'd rather use the official API: access is granted case by case, and **every Plexboxd user needs their own**. There are no shared keys in this project, and there never will be: credentials are issued to the person Letterboxd approved.
 
 **How to ask:**
 
 1. Email **api@letterboxd.com**.
 2. Briefly explain what you'll use it for. You can copy the template below and change the details.
 3. Wait for Letterboxd to reply. Approval is at their discretion, and there's no set timeline.
-4. When you get a client ID and secret, put them in your `.env` file as shown in [Quick start](#quick-start).
+4. When you get a client ID and secret, put them in `.env` as `LETTERBOXD_CLIENT_ID` and `LETTERBOXD_CLIENT_SECRET`, set `PUBLIC_URL`, and restart. Plexboxd switches to API mode; sign in with **Sign in with Letterboxd** on the dashboard.
 
 When Letterboxd asks for a **redirect URL**, give the address of your Plexboxd dashboard followed by `/letterboxd/callback`, for example `http://192.168.1.50:8977/letterboxd/callback`. It must match `PUBLIC_URL` in your `.env`.
 
@@ -211,15 +242,27 @@ Keep your client secret private. It belongs in your `.env` file, which is alread
 ## FAQ
 
 <details>
-<summary><b>Why "official API only"? Wouldn't scraping be easier?</b></summary>
+<summary><b>Why isn't this just using the official API?</b></summary>
 <br>
-Easier, maybe, but it goes against what Letterboxd allows, it breaks whenever their site changes, and it means handing a tool your login cookies. The official API is stable, respects your account, and is what Letterboxd wants third-party tools to use. Plexboxd will never include a scraping or browser-automation mode.
+Because Letterboxd grants API access case by case, and most requests for a personal sync tool don't get a key. Plexboxd supports the API for people who have one; web mode exists so everyone else can use it. The API is the better option when you can get it: it's stable and it's what Letterboxd wants third-party tools to use.
 </details>
 
 <details>
-<summary><b>Why do I have to request my own Letterboxd API access? Can't Plexboxd include a key?</b></summary>
+<summary><b>Is web mode safe for my account?</b></summary>
 <br>
-Letterboxd approves API access per applicant, and a client secret is meant to stay private. A key published in an open-source project would be exposed to everyone and would likely be revoked. Each user requests access for themselves, and Letterboxd decides. It's an extra step, but it keeps Plexboxd fully above board with Letterboxd.
+Plexboxd does the same things you'd do by hand (open a film page, save a diary entry), a few requests per film, from your own hardware, and nothing is sent anywhere but letterboxd.com. Your cookies or session live in <code>./data</code> on your server; keep that folder private and set <code>UI_PASSWORD</code> if other people can reach the dashboard. It is still unofficial, and whether Letterboxd is fine with it is their call. Don't run it for other people's accounts.
+</details>
+
+<details>
+<summary><b>Why does it need FlareSolverr? Can't it just send requests?</b></summary>
+<br>
+Cloudflare sits in front of letterboxd.com and challenges requests that don't look like a real browser, and the sign-in page is always challenged. The solver is a real (headless) browser that passes the challenge once; Plexboxd reuses the cookies it got until they expire. Any FlareSolverr-compatible service works, and a proxy can be added if your server's IP is blocked.
+</details>
+
+<details>
+<summary><b>Can Plexboxd include an API key?</b></summary>
+<br>
+No. Letterboxd approves API access per applicant, and a client secret is meant to stay private. A key published in an open-source project would be exposed to everyone and would likely be revoked.
 </details>
 
 <details>
@@ -261,32 +304,36 @@ Plex stores user reviews on its own servers, not on your Plex server. Plexboxd r
 <details>
 <summary><b>Where is my data stored?</b></summary>
 <br>
-In the <code>./data</code> folder next to your compose file: settings, sync history, and the access tokens from your Plex and Letterboxd sign-ins. Nothing is sent anywhere except Plex and Letterboxd.
+In the <code>./data</code> folder next to your compose file: settings, sync history, the Plex token, and your Letterboxd sign-in (session cookies in web mode, API tokens in API mode). A password entered on the dashboard is not stored. Nothing is sent anywhere except Plex, Letterboxd and your own solver.
 </details>
 
 ## Troubleshooting
 
 | What you see | What to do |
 |---|---|
-| **"Sign in to Letterboxd again"** | Your Letterboxd access was revoked or expired. Click **Reconnect**. Pending watches are held, not lost. |
+| **"Sign in to Letterboxd again" / "session has expired"** | Your Letterboxd session or access expired. Sign in again from the dashboard (or set `LETTERBOXD_USERNAME`/`PASSWORD` for automatic re-sign-in). Pending watches are held, not lost. |
+| **"Cloudflare challenge and no solver is configured"** | Set `FLARESOLVERR_URL` in `.env` (the compose file starts FlareSolverr at `http://127.0.0.1:8191`) and `docker compose up -d`. |
+| **"Cloudflare is still challenging requests after the solver ran"** | Make sure the solver runs on the same machine/IP as Plexboxd, try `LETTERBOXD_VIA_SOLVER=all`, try Byparr instead of FlareSolverr, or add `LETTERBOXD_PROXY`. **Diagnostics** shows what the solver gets back. |
+| **"didn't answer with JSON" / "didn't hand out a CSRF token"** | letterboxd.com changed its pages or forms. Open an issue with the Diagnostics output. |
 | **"Plex reviews couldn't be read"** | Plex changed its reviews service. Watches and ratings keep syncing. Run **Diagnostics** and check the issues for a fix. |
 | **A movie shows "Skipped: no match"** | It has no TMDB/IMDb ID in Plex. Use **Fix Match** in Plex, then press **Retry**. |
 | **Nothing shows up after watching** | Check the **Plex account ID** setting (1 is the server owner), then run **Diagnostics**. |
 | **Diary dates are a day off** | Set `TZ` in your `.env` to your time zone, then `docker compose up -d`. |
 | **Letterboxd sign-in says the redirect URL doesn't match** | `PUBLIC_URL` in `.env` must be exactly the address registered with Letterboxd (redirect `PUBLIC_URL/letterboxd/callback`). |
-| **"Add your LETTERBOXD_CLIENT_ID…"** | Your `.env` is missing your Letterboxd API credentials, or the container wasn't restarted after adding them. |
+| **"Add your LETTERBOXD_CLIENT_ID…"** | You're in API mode without credentials. Add them, or set `LETTERBOXD_MODE=web`. |
 
 ## Roadmap
 
 - [x] Plex sign-in, watch history, ratings and reviews
 - [x] Rewatch detection, duplicate protection, preview mode, dashboard
+- [x] Web mode: no Letterboxd API needed, with a pluggable Cloudflare solver
 - [ ] Prebuilt Docker image on GitHub Container Registry
 - [ ] Multiple Plex users, each with their own Letterboxd account
 - [ ] Optional push notification when an entry is logged
 
 ## Contributing
 
-Issues and pull requests are welcome. Run the tests with `pip install -r requirements.txt pytest && python -m pytest`. Contributions have to keep to the project's one rule: **Letterboxd is accessed only through its official API.** Pull requests that add scraping, browser automation, or cookie-based access won't be merged.
+Issues and pull requests are welcome. Run the tests with `pip install -r requirements.txt pytest && python -m pytest`. The web-mode client (`plexboxd/letterboxd_web.py`) depends on letterboxd.com's pages and forms, so fixes after a site change are the most useful kind of contribution; please include the Diagnostics output in issues.
 
 ## Disclaimer
 

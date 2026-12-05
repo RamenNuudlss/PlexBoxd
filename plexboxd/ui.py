@@ -138,6 +138,8 @@ def connect_cards(ctx: dict) -> str:
 
 
 def letterboxd_card(ctx: dict) -> str:
+    if ctx.get("lb_mode") == "web":
+        return letterboxd_web_card(ctx)
     if not ctx.get("lb_configured"):
         return f"""<div class="card"><h2>2. Connect Letterboxd</h2>
 <p>Plexboxd uses the official Letterboxd API, which needs <strong>your own</strong> API client ID and secret from Letterboxd.</p>
@@ -153,6 +155,49 @@ your <code>.env</code> file.</li>
 <form method="post" action="/letterboxd/start"><button class="primary">Sign in with Letterboxd</button></form></div>"""
 
 
+def letterboxd_web_card(ctx: dict, standalone: bool = False) -> str:
+    solver = ctx.get("solver_url")
+    solved = ctx.get("solver_at")
+    if solver:
+        solver_html = (f'<p class="muted" style="font-size:13px">Cloudflare solver: <code>{escape(solver)}</code> '
+                       f'({escape(ctx.get("solver_via") or "challenge")} mode, last used {escape(ago(solved))}).</p>')
+    else:
+        solver_html = ('<div class="banner warn" style="margin:0 0 12px"><strong>No Cloudflare solver set.</strong> letterboxd.com '
+                       'usually challenges requests from a server, so set <code>FLARESOLVERR_URL</code> in your '
+                       '<code>.env</code> (FlareSolverr or Byparr) and restart. Pasting cookies may still work for a while without one.</div>')
+    env_login = ('<p class="muted" style="font-size:13px">LETTERBOXD_USERNAME / LETTERBOXD_PASSWORD are set, so Plexboxd '
+                 'signs in again by itself when the session expires.</p>' if ctx.get("lb_env_login") else "")
+    password_form = (f"""<form method="post" action="/letterboxd/password">
+<label>Username</label><input type="text" name="username" autocomplete="username" required>
+<label>Password</label><input type="password" name="password" autocomplete="current-password" required>
+<p class="muted" style="font-size:13px;margin:8px 0">Sent once to letterboxd.com's own sign-in form and not stored. The sign-in
+page is behind Cloudflare, so this needs the solver{"" if solver else " (not set)"}. Accounts with two-factor sign-in: use cookies instead.</p>
+<button class="primary">Sign in to Letterboxd</button></form>""")
+    cookie_form = """<form method="post" action="/letterboxd/cookies">
+<label>Cookie header from letterboxd.com</label>
+<textarea name="cookies" placeholder="letterboxd.user.CURRENT=...; letterboxd.signed.in.as=...; com.xk72.webparts.csrf=...; cf_clearance=..." required></textarea>
+<label>Username (only if it isn't in the cookies)</label><input type="text" name="username" placeholder="yourname">
+<p class="muted" style="font-size:13px;margin:8px 0">In your browser, signed in to letterboxd.com: open DevTools &rarr; Network, reload the page,
+click the first request to letterboxd.com, and copy the whole <code>Cookie</code> request header. Treat it like a password.</p>
+<button class="primary">Use these cookies</button></form>"""
+    title = "Connect Letterboxd" if standalone else "2. Connect Letterboxd"
+    return f"""<div class="card"><h2>{title}</h2>
+<p>No API access needed: Plexboxd signs in to letterboxd.com as you and uses the site's own diary form. This is unofficial;
+Letterboxd can change the site or object at any time.</p>{solver_html}{env_login}
+<details open><summary>Option A: paste your browser cookies (recommended)</summary>{cookie_form}</details>
+<details><summary>Option B: username and password</summary>{password_form}</details></div>"""
+
+
+def connect_letterboxd_page(ctx: dict) -> str:
+    flash = ""
+    if ctx.get("flash"):
+        kind, msg = ctx["flash"]
+        flash = f'<div class="banner {escape(kind)}">{escape(msg)}</div>'
+    return page(f"""<header><div class="brand"><div class="logo">P</div>Plexboxd</div></header>{flash}
+{letterboxd_web_card(ctx, standalone=True)}
+<div class="row" style="margin-top:12px"><a class="btn" href="/">Back</a></div>""", "Connect Letterboxd")
+
+
 def banners(ctx: dict) -> str:
     out = []
     if ctx.get("flash"):
@@ -160,9 +205,14 @@ def banners(ctx: dict) -> str:
         out.append(f'<div class="banner {escape(kind)}">{escape(msg)}</div>')
     lb = ctx.get("lb_status")
     if ctx.get("lb_username") and lb and not lb.get("ok"):
-        out.append(f'<div class="banner bad"><strong>Letterboxd needs you to sign in again.</strong> {escape(lb.get("message",""))} '
-                   f'Watches are held, not lost.<form method="post" action="/letterboxd/start" style="display:inline;margin-left:8px">'
-                   f'<button class="small">Sign in with Letterboxd</button></form></div>')
+        if ctx.get("lb_mode") == "web":
+            out.append(f'<div class="banner bad"><strong>Letterboxd problem.</strong> {escape(lb.get("message",""))} '
+                       f'Watches are held, not lost. <a class="btn small" href="/letterboxd/connect" style="margin-left:8px">Sign in again</a> '
+                       f'<a class="btn small" href="/doctor">Diagnostics</a></div>')
+        else:
+            out.append(f'<div class="banner bad"><strong>Letterboxd needs you to sign in again.</strong> {escape(lb.get("message",""))} '
+                       f'Watches are held, not lost.<form method="post" action="/letterboxd/start" style="display:inline;margin-left:8px">'
+                       f'<button class="small">Sign in with Letterboxd</button></form></div>')
     pl = ctx.get("plex_status")
     if ctx.get("plex_connected") and pl and not pl.get("ok"):
         out.append(f'<div class="banner bad"><strong>Plex problem:</strong> {escape(pl.get("message",""))}</div>')
@@ -253,11 +303,13 @@ def dashboard(ctx: dict) -> str:
     body += '<div class="grid">' + settings_card(ctx["settings"], ctx.get("sync_from"))
     body += f"""<div class="card"><h2>Accounts</h2>
 <p>Plex: {escape(ctx.get("plex_username") or "not connected")}{" on " + escape(ctx["plex_server_name"]) if ctx.get("plex_server_name") else ""}<br>
-Letterboxd: {"@" + escape(ctx["lb_username"]) if ctx.get("lb_username") else "not connected"}</p>
+Letterboxd: {"@" + escape(ctx["lb_username"]) if ctx.get("lb_username") else "not connected"}
+<span class="tag">{"official API" if ctx.get("lb_mode") == "api" else "web mode, no API"}</span></p>
 <div class="row">
 <a class="btn" href="/setup/server">Change Plex server</a>
 <form method="post" action="/plex/start"><button>Re-sign in to Plex</button></form>
-<form method="post" action="/letterboxd/start"><button>Re-sign in to Letterboxd</button></form>
+{'<a class="btn" href="/letterboxd/connect">Re-sign in to Letterboxd</a>' if ctx.get("lb_mode") == "web"
+  else '<form method="post" action="/letterboxd/start"><button>Re-sign in to Letterboxd</button></form>'}
 <form method="post" action="/letterboxd/logout"><button class="danger">Sign out of Letterboxd</button></form>
 </div></div></div>"""
     body += '<footer><a href="/doctor">Diagnostics</a><span>Plexboxd</span></footer>'

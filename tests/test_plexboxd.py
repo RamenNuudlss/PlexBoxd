@@ -75,9 +75,15 @@ def test_film_and_entry_parsing():
 
 def test_duplicate_window():
     feed = [DiaryEntry("L1", "2b8a", date(2026, 11, 4), False)]
-    assert is_duplicate(feed, "2b8a", date(2026, 11, 5))
-    assert not is_duplicate(feed, "2b8a", date(2026, 11, 7))
-    assert not is_duplicate(feed, "zzzz", date(2026, 11, 4))
+    film = Film(film_id="2b8a", slug="fight-club", url="")
+    other = Film(film_id="zzzz", slug="x", url="")
+    assert is_duplicate(feed, film, date(2026, 11, 5))
+    assert not is_duplicate(feed, film, date(2026, 11, 7))
+    assert not is_duplicate(feed, other, date(2026, 11, 4))
+    # web mode: the RSS feed only knows TMDB ids
+    feed = [DiaryEntry("77", None, date(2026, 11, 4), False, tmdb_id="550")]
+    assert is_duplicate(feed, Film(film_id="123", slug="fight-club", url="", tmdb_id="550"), date(2026, 11, 4))
+    assert not is_duplicate(feed, Film(film_id="123", slug="fight-club", url="", tmdb_id="551"), date(2026, 11, 4))
 
 
 # ---------------------------------------------------------------- Letterboxd API client (mocked HTTP)
@@ -375,7 +381,9 @@ def test_late_review_updates_entry(setup):
     w = db.recent_watches()[0]
     db.update_watch(w["id"], last_checked=0)
     run(eng.poll_once())
-    assert lb.updated == [("LE9", {"rating10": 8, "review": "Better the second time.", "spoilers": False})]
+    assert len(lb.updated) == 1 and lb.updated[0][0] == "LE9"
+    assert {k: lb.updated[0][1][k] for k in ("rating10", "review", "spoilers")} == \
+        {"rating10": 8, "review": "Better the second time.", "spoilers": False}
     db.update_watch(w["id"], last_checked=0)
     run(eng.poll_once())
     assert len(lb.updated) == 1  # nothing new, no repeat update
@@ -409,6 +417,7 @@ def test_web_app_without_credentials(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(web, "LB_CLIENT_ID", "")
     monkeypatch.setattr(web, "LB_CLIENT_SECRET", "")
+    monkeypatch.setattr(web, "LB_MODE", "api")
     from fastapi.testclient import TestClient
     with TestClient(web.app) as c:
         r = c.get("/")
@@ -450,3 +459,207 @@ def test_web_app_letterboxd_sign_in(tmp_path, monkeypatch):
         assert web.S.db.get("lb_member_id") == "M1" and web.S.lb.signed_in()
         c.post("/letterboxd/logout")
         assert not web.S.lb.signed_in()
+
+
+# ---------------------------------------------------------------- Web mode (no API) + Cloudflare solver
+
+from plexboxd import solver as solver_mod
+from plexboxd.letterboxd_web import (LetterboxdWebClient, build_diary_form, parse_cookie_header, parse_film_page,
+                                     parse_rss)
+
+FILM_HTML = ('<html><head><meta property="og:title" content="Fight Club (1999)"></head><body>'
+             '<div id="poster" class="film-poster" data-film-id="2651" data-film-slug="fight-club"></div>'
+             '<a href="https://www.themoviedb.org/movie/550/">TMDB</a></body></html>')
+
+RSS = """<?xml version="1.0"?><rss xmlns:letterboxd="https://letterboxd.com" xmlns:tmdb="https://themoviedb.org">
+<channel><item><title>Fight Club, 1999 - ★★★★½</title><guid isPermaLink="false">letterboxd-watch-910</guid>
+<letterboxd:watchedDate>2026-11-04</letterboxd:watchedDate><letterboxd:rewatch>Yes</letterboxd:rewatch>
+<letterboxd:filmTitle>Fight Club</letterboxd:filmTitle><tmdb:movieId>550</tmdb:movieId></item>
+<item><title>A list</title><guid>letterboxd-list-5</guid></item>
+<item><title>Heat, 1995</title><guid>letterboxd-review-911</guid><letterboxd:watchedDate>2026-11-01</letterboxd:watchedDate>
+<letterboxd:rewatch>No</letterboxd:rewatch><tmdb:movieId>949</tmdb:movieId></item></channel></rss>"""
+
+
+def test_parse_cookie_header_formats():
+    assert parse_cookie_header("Cookie: a=1; b=x=y") == {"a": "1", "b": "x=y"}
+    assert parse_cookie_header("# Netscape\n.letterboxd.com\tTRUE\t/\tTRUE\t0\tcf_clearance\tabc\n") == {"cf_clearance": "abc"}
+    assert parse_cookie_header("") == {}
+
+
+def test_parse_film_page_and_rss():
+    f = parse_film_page(FILM_HTML, "https://letterboxd.com/film/fight-club/")
+    assert (f.film_id, f.slug, f.name, f.year, f.tmdb_id) == ("2651", "fight-club", "Fight Club", 1999, "550")
+    assert parse_film_page("<html>nothing</html>", "https://letterboxd.com/film/x/") is None
+    entries = parse_rss(RSS)
+    assert [(e.entry_id, e.tmdb_id, e.rewatch, e.watched_date) for e in entries] == \
+        [("910", "550", True, date(2026, 11, 4)), ("911", "949", False, date(2026, 11, 1))]
+
+
+def test_diary_form():
+    form = build_diary_form(film_id="2651", watched=date(2026, 12, 4), rating10=9, review="Great.", spoilers=True,
+                            rewatch=False, viewing_id="910")
+    assert form == {"filmId": "2651", "specifiedDate": "true", "viewingDateStr": "2026-12-04", "rewatch": "false",
+                    "viewingId": "910", "rating": "9", "review": "Great.", "containsSpoilers": "true"}
+    bare = build_diary_form(film_id="1", watched=date(2026, 1, 1), rating10=None, review=None, spoilers=False, rewatch=True)
+    assert "rating" not in bare and "review" not in bare and bare["rewatch"] == "true"
+
+
+def test_challenge_detection():
+    assert solver_mod.looks_like_challenge(403, {"server": "cloudflare"}, "<title>Just a moment...</title>")
+    assert solver_mod.looks_like_challenge(200, {"cf-mitigated": "challenge"}, "")
+    assert not solver_mod.looks_like_challenge(200, {}, "<html>fine</html>")
+    assert not solver_mod.looks_like_challenge(404, {}, "not found")
+    assert solver_mod.extract_json_from_html('<html><body><pre style="x">{"a": 1}</pre></body></html>') == '{"a": 1}'
+
+
+class FakeSite:
+    """letterboxd.com + a FlareSolverr endpoint, both behind one httpx MockTransport."""
+
+    def __init__(self, challenge_until_cleared: bool = True):
+        self.challenge = challenge_until_cleared
+        self.posts: list[dict] = []
+        self.solver_calls = 0
+        self.transport = httpx.MockTransport(self.handle)
+
+    def handle(self, req: httpx.Request) -> httpx.Response:
+        url, path = str(req.url), req.url.path
+        if "solver" in req.url.host:
+            self.solver_calls += 1
+            return httpx.Response(200, json={"status": "ok", "solution": {
+                "url": "https://letterboxd.com/", "status": 200, "response": "<html>ok</html>",
+                "cookies": [{"name": "cf_clearance", "value": "cleared"}, {"name": "com.xk72.webparts.csrf", "value": "tok"}],
+                "userAgent": "SolverBrowser/1.0"}})
+        cookies = dict(p.strip().split("=", 1) for p in req.headers.get("cookie", "").split(";") if "=" in p)
+        if self.challenge and cookies.get("cf_clearance") != "cleared":
+            return httpx.Response(403, headers={"cf-mitigated": "challenge", "server": "cloudflare"},
+                                  text="<title>Just a moment...</title>")
+        if self.challenge and req.headers.get("user-agent") != "SolverBrowser/1.0":
+            return httpx.Response(403, text="cloudflare: wrong UA for this clearance")
+        signed_in = cookies.get("letterboxd.user.CURRENT") == "sess"
+        if path == "/settings/":
+            if not signed_in:
+                return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
+            return httpx.Response(200, text='<input name="username" value="ramen">')
+        if path == "/sign-in/":
+            return httpx.Response(200, text="sign in page")
+        if path == "/tmdb/550/":
+            return httpx.Response(302, headers={"location": "https://letterboxd.com/film/fight-club/"})
+        if path == "/film/fight-club/":
+            return httpx.Response(200, text=FILM_HTML)
+        if path == "/tmdb/999999/":
+            return httpx.Response(404, text="nope")
+        if path == "/ramen/rss/":
+            return httpx.Response(200, text=RSS)
+        if path == "/s/save-diary-entry":
+            if not signed_in:
+                return httpx.Response(302, headers={"location": "https://letterboxd.com/sign-in/"})
+            form = dict(parse_qs(req.content.decode()))
+            form = {k: v[0] for k, v in form.items()}
+            self.posts.append(form)
+            if form.get("__csrf") != "tok":
+                return httpx.Response(200, json={"result": False, "messages": ["bad csrf"]})
+            return httpx.Response(200, json={"result": True, "csrf": "tok"})
+        if path == "/user/login.do":
+            form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+            if form.get("password") == "pw":
+                return httpx.Response(200, json={"result": "success"},
+                                      headers=[("set-cookie", "letterboxd.user.CURRENT=sess; Path=/"),
+                                               ("set-cookie", "letterboxd.signed.in.as=ramen; Path=/")])
+            return httpx.Response(200, json={"result": "error", "messages": ["Wrong password"]})
+        if path == "/":
+            return httpx.Response(200, text="home", headers={"set-cookie": "com.xk72.webparts.csrf=tok; Path=/"})
+        return httpx.Response(404, text="?")
+
+
+def make_web_client(site: FakeSite, state: dict, solver_url: str | None = "http://solver:8191", **kw) -> LetterboxdWebClient:
+    solver = solver_mod.make_solver(solver_url, transport=site.transport)
+    return LetterboxdWebClient(load_state=lambda: state.get("s"), save_state=lambda v: state.__setitem__("s", v),
+                               solver=solver, transport=site.transport, **kw)
+
+
+def test_web_client_cookie_signin_solver_and_logging():
+    site, state = FakeSite(), {}
+    lb = make_web_client(site, state)
+    assert not lb.signed_in()
+    me = run(lb.sign_in_with_cookies("letterboxd.user.CURRENT=sess; letterboxd.signed.in.as=ramen"))
+    assert me == {"id": "ramen", "username": "ramen", "displayName": "ramen"}
+    assert site.solver_calls == 1 and state["s"]["user_agent"] == "SolverBrowser/1.0"
+    film = run(lb.resolve_film("550", None))
+    assert (film.film_id, film.slug, film.tmdb_id) == ("2651", "fight-club", "550")
+    assert run(lb.resolve_film("999999", None)) is None
+    feed = run(lb.diary("ramen"))
+    assert len(feed) == 2 and feed[0].tmdb_id == "550"
+    vid = run(lb.create_entry(member_id="ramen", film=film, watched=date(2026, 11, 4), rating10=9,
+                              review="Great.", spoilers=False, rewatch=True))
+    assert vid == "910"  # looked up in the RSS feed afterwards
+    assert site.posts[-1]["filmId"] == "2651" and site.posts[-1]["rating"] == "9" and site.posts[-1]["rewatch"] == "true"
+    run(lb.update_entry("910", rating10=8, review="Edited.", spoilers=True, film_id="2651", watched=date(2026, 11, 4)))
+    assert site.posts[-1]["viewingId"] == "910" and site.posts[-1]["containsSpoilers"] == "true"
+    assert site.solver_calls == 1  # the clearance kept working; no second solve
+    run(lb.close())
+
+
+def test_web_client_password_signin_and_expiry():
+    site, state = FakeSite(), {}
+    lb = make_web_client(site, state)
+    with pytest.raises(NotSignedIn):
+        run(lb.sign_in_with_password("ramen", "wrong"))
+    assert not lb.signed_in()
+    me = run(lb.sign_in_with_password("ramen", "pw"))
+    assert me["username"] == "ramen" and lb.signed_in()
+    # session gone: the site bounces to sign-in -> NotSignedIn, and the engine holds entries
+    state["s"]["cookies"]["letterboxd.user.CURRENT"] = "stale"
+    with pytest.raises(NotSignedIn):
+        run(lb.create_entry(member_id="ramen", film=Film("2651", "fight-club", "", tmdb_id="550"),
+                            watched=date(2026, 11, 4), rating10=None, review=None, spoilers=False, rewatch=False))
+    run(lb.close())
+
+
+def test_web_client_blocked_without_solver():
+    site, state = FakeSite(), {}
+    lb = make_web_client(site, state, solver_url=None)
+    with pytest.raises(solver_mod.Blocked):
+        run(lb.sign_in_with_cookies("letterboxd.user.CURRENT=sess; letterboxd.signed.in.as=ramen"))
+    run(lb.close())
+
+
+def test_web_client_cookies_without_signin_rejected():
+    site, state = FakeSite(challenge_until_cleared=False), {}
+    lb = make_web_client(site, state, solver_url=None)
+    with pytest.raises(NotSignedIn):
+        run(lb.sign_in_with_cookies("cf_clearance=x; something=else"))
+    run(lb.close())
+
+
+def test_sync_engine_holds_watch_when_blocked(setup):
+    db, plex, lb, eng = setup
+    db.update_settings(preview_mode=False)
+    start(db)
+    add_play(plex, int(time.time()) - 3600)
+    lb.fail_with = solver_mod.Blocked("Cloudflare challenge")
+    run(eng.poll_once())
+    w = db.recent_watches()[0]
+    assert w["status"] == "waiting" and w["due_at"] > time.time() and db.get("lb_status")["ok"] is False
+
+
+def test_web_app_in_web_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("PLEXBOXD_NO_LOOP", "1")
+    import plexboxd.web as web
+    monkeypatch.setattr(web, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(web, "LB_CLIENT_ID", "")
+    monkeypatch.setattr(web, "LB_CLIENT_SECRET", "")
+    monkeypatch.setattr(web, "LB_MODE", "auto")
+    monkeypatch.setattr(web, "FLARESOLVERR_URL", "")
+    from fastapi.testclient import TestClient
+    with TestClient(web.app) as c:
+        r = c.get("/")
+        assert r.status_code == 200 and "No API access needed" in r.text and "FLARESOLVERR_URL" in r.text
+        assert web.S.lb.mode == "web"
+        r = c.post("/letterboxd/start", follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/letterboxd/connect"
+        r = c.get("/letterboxd/connect")
+        assert r.status_code == 200 and "Cookie header" in r.text
+        r = c.post("/letterboxd/cookies", data={"cookies": "junk=1"}, follow_redirects=False)
+        assert r.status_code == 303 and "don%27t%20include" in r.headers["location"]
+        r = c.get("/doctor.json")
+        assert any(x["check"] == "Letterboxd mode" for x in r.json())

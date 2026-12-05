@@ -10,6 +10,7 @@ from typing import Any
 
 from .db import DB
 from .letterboxd import DiaryEntry, Film, LetterboxdClient, LetterboxdError, NotConfigured, NotSignedIn
+from .solver import Blocked
 from .plex import PlexClient, PlexError, parse_guids, plex_rating_to_letterboxd
 
 log = logging.getLogger("plexboxd.sync")
@@ -25,19 +26,19 @@ def watch_date(viewed_at: int) -> date:
     return datetime.fromtimestamp(viewed_at).date()
 
 
-def is_duplicate(feed: list[DiaryEntry], film_id: str | None, watched: date) -> bool:
-    if not film_id:
+def is_duplicate(feed: list[DiaryEntry], film: Film | None, watched: date) -> bool:
+    if not film:
         return False
     for e in feed:
-        if e.film_id == str(film_id) and e.watched_date and abs((e.watched_date - watched).days) <= DUPLICATE_WINDOW_DAYS:
+        if e.same_film(film) and e.watched_date and abs((e.watched_date - watched).days) <= DUPLICATE_WINDOW_DAYS:
             return True
     return False
 
 
-def earlier_in_feed(feed: list[DiaryEntry], film_id: str | None, watched: date) -> bool:
-    if not film_id:
+def earlier_in_feed(feed: list[DiaryEntry], film: Film | None, watched: date) -> bool:
+    if not film:
         return False
-    return any(e.film_id == str(film_id) and e.watched_date and
+    return any(e.same_film(film) and e.watched_date and
                e.watched_date < watched - timedelta(days=DUPLICATE_WINDOW_DAYS) for e in feed)
 
 
@@ -46,7 +47,8 @@ class AuthProblem(Exception):
 
 
 class SyncEngine:
-    def __init__(self, db: DB, letterboxd: LetterboxdClient, data_dir: str = "/data"):
+    def __init__(self, db: DB, letterboxd: Any, data_dir: str = "/data"):
+        # `letterboxd` is a LetterboxdClient (official API) or a LetterboxdWebClient (web mode)
         self.db = db
         self.lb = letterboxd
         self.data_dir = data_dir
@@ -201,7 +203,7 @@ class SyncEngine:
             if film_row:
                 film = Film(film_id=film_row["film_id"], slug=film_row["slug"],
                             url=f"https://letterboxd.com/film/{film_row['slug']}/" if film_row["slug"]
-                            else f"https://boxd.it/{film_row['film_id']}")
+                            else f"https://boxd.it/{film_row['film_id']}", tmdb_id=film_row["tmdb_id"] or guids["tmdb"])
             else:
                 film = await self.lb.resolve_film(guids["tmdb"], guids["imdb"])
                 if film:
@@ -213,7 +215,7 @@ class SyncEngine:
 
             watched = watch_date(w["viewed_at"])
             feed = await self._feed()
-            if is_duplicate(feed, film.film_id, watched):
+            if is_duplicate(feed, film, watched):
                 self.db.update_watch(w["id"], status="skipped", tmdb_id=guids["tmdb"], imdb_id=guids["imdb"],
                                      lb_film_id=film.film_id, lb_slug=film.slug,
                                      error="Already in your Letterboxd diary for this date.")
@@ -247,6 +249,12 @@ class SyncEngine:
             raise AuthProblem(str(e)) from e
         except PlexError:
             raise
+        except Blocked as e:
+            # Cloudflare in the way (web mode). Not an auth problem: hold the watch and try again later.
+            self._status("lb_status", False, str(e))
+            self.db.update_watch(w["id"], status="waiting", due_at=int(time.time()) + 30 * 60, error=str(e))
+            log.warning("Blocked by Cloudflare while logging %s: %s", w.get("title"), e)
+            return self.db.watch(w["id"])
         except Exception as e:
             attempts = int(w.get("attempts") or 0) + 1
             fields: dict[str, Any] = {"attempts": attempts, "error": f"{type(e).__name__}: {e}"}
@@ -263,7 +271,7 @@ class SyncEngine:
                           feed: list[DiaryEntry], watched: date) -> bool:
         if self.db.earlier_synced(guids["tmdb"], guids["imdb"], w["viewed_at"], w["id"]):
             return True
-        if earlier_in_feed(feed, film.film_id, watched):
+        if earlier_in_feed(feed, film, watched):
             return True
         try:
             history = await plex.item_history(w["rating_key"], int(self.db.settings()["plex_account_id"]))
@@ -304,13 +312,14 @@ class SyncEngine:
                 continue
             try:
                 await self.lb.update_entry(w["lb_viewing_id"], rating10=rating, review=review_text,
-                                           spoilers=spoilers)
+                                           spoilers=spoilers, film_id=w["lb_film_id"],
+                                           watched=watch_date(w["viewed_at"]), rewatch=bool(w["rewatch"]))
                 self.db.update_watch(w["id"], review=review_text, rating=rating, spoilers=int(spoilers),
                                      review_synced=int(bool(review_text)), rating_synced=rating, error=None)
                 log.info("Updated %s on Letterboxd with your later review/rating", w["title"])
             except (NotSignedIn, NotConfigured) as e:
                 raise AuthProblem(str(e)) from e
-            except LetterboxdError as e:
+            except (LetterboxdError, Blocked) as e:
                 self.db.update_watch(w["id"], error=f"Couldn't update with your later review: {e}")
 
     # ---- dashboard actions -----------------------------------------------------------
