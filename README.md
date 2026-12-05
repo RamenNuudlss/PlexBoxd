@@ -103,7 +103,13 @@ That's enough for web mode. The other variables in `.env.example` are optional (
 docker compose up -d --build
 ```
 
-This starts two containers: `plexboxd` (a small Python image, builds in under a minute) and `flaresolverr` (a headless browser the solver uses; first pull is a few hundred MB). Plexboxd runs on the host network, so it reaches the solver at `127.0.0.1:8191`.
+Already running FlareSolverr or Byparr for something else (Prowlarr, Jackett...)? Point `FLARESOLVERR_URL` at it and you're done. Otherwise let the compose file start one for you:
+
+```bash
+docker compose --profile solver up -d --build
+```
+
+That adds a `plexboxd-flaresolverr` container (a headless browser; first pull is a few hundred MB) on `127.0.0.1:8191`, which is what `.env.example` points at. Plexboxd runs on the host network, so it reaches it there.
 
 **4. Open the dashboard** at your `PUBLIC_URL` and:
 
@@ -156,7 +162,7 @@ Plexboxd picks the mode by itself (`LETTERBOXD_MODE=auto`): API mode if `LETTERB
 
 letterboxd.com is behind Cloudflare, which challenges requests that don't come from a real browser. A solver is a separate service that opens the page in a headless browser, passes the challenge, and hands back the resulting cookies (`cf_clearance` and friends) and the browser's User-Agent. Plexboxd then makes its own requests with those, and asks the solver again when Cloudflare stops accepting them.
 
-- The compose file starts **FlareSolverr**. Any service that speaks the FlareSolverr API works: [Byparr](https://github.com/ThePhaseless/Byparr) is a drop-in replacement if FlareSolverr stops passing the challenge. Point `FLARESOLVERR_URL` at it.
+- The compose file can start **FlareSolverr** for you (`docker compose --profile solver up -d`), or point `FLARESOLVERR_URL` at one you already run. Any service that speaks the FlareSolverr API works: [Byparr](https://github.com/ThePhaseless/Byparr) is a drop-in replacement if FlareSolverr stops passing the challenge. Point `FLARESOLVERR_URL` at it.
 - Cloudflare ties the clearance to the IP address it was issued for, so run the solver on the same machine or network as Plexboxd (the compose file does).
 - `LETTERBOXD_VIA_SOLVER=challenge` (default) uses the solver only when challenged. If Cloudflare keeps challenging direct requests anyway, set `LETTERBOXD_VIA_SOLVER=all` to send every Letterboxd request through the solver's browser. Slower, but it's the real thing.
 - If your server's IP is blocked outright, `LETTERBOXD_PROXY` sends Letterboxd requests through an HTTP or SOCKS proxy (for example a residential one). The solver then needs the same proxy (see its own docs).
@@ -312,7 +318,7 @@ In the <code>./data</code> folder next to your compose file: settings, sync hist
 | What you see | What to do |
 |---|---|
 | **"Sign in to Letterboxd again" / "session has expired"** | Your Letterboxd session or access expired. Sign in again from the dashboard (or set `LETTERBOXD_USERNAME`/`PASSWORD` for automatic re-sign-in). Pending watches are held, not lost. |
-| **"Cloudflare challenge and no solver is configured"** | Set `FLARESOLVERR_URL` in `.env` (the compose file starts FlareSolverr at `http://127.0.0.1:8191`) and `docker compose up -d`. |
+| **"Cloudflare challenge and no solver is configured"** | Set `FLARESOLVERR_URL` in `.env` to your FlareSolverr/Byparr, or start the bundled one with `docker compose --profile solver up -d` and use `http://127.0.0.1:8191`. |
 | **"Cloudflare is still challenging requests after the solver ran"** | Make sure the solver runs on the same machine/IP as Plexboxd, try `LETTERBOXD_VIA_SOLVER=all`, try Byparr instead of FlareSolverr, or add `LETTERBOXD_PROXY`. **Diagnostics** shows what the solver gets back. |
 | **"didn't answer with JSON" / "didn't hand out a CSRF token"** | letterboxd.com changed its pages or forms. Open an issue with the Diagnostics output. |
 | **"Plex reviews couldn't be read"** | Plex changed its reviews service. Watches and ratings keep syncing. Run **Diagnostics** and check the issues for a fix. |

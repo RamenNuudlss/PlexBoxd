@@ -12,17 +12,16 @@ services:
     volumes:
       # Settings, sync history and your Plex/Letterboxd sign-in live here.
       - ./data:/data
-    depends_on:
-      - flaresolverr
 
-  # Cloudflare solver for web mode (no Letterboxd API). It opens letterboxd.com in a real
-  # browser, passes the challenge, and hands the resulting cookies to Plexboxd.
-  # Set FLARESOLVERR_URL=http://127.0.0.1:8191 in .env (Plexboxd is on the host network).
-  # Any FlareSolverr-compatible service works here, e.g. ghcr.io/thephaseless/byparr.
-  # Not needed in API mode: remove this service and the depends_on above.
+  # Optional Cloudflare solver for web mode, for people who don't already run one.
+  # Only started with:  docker compose --profile solver up -d --build
+  # Then set FLARESOLVERR_URL=http://127.0.0.1:8191 in .env (Plexboxd is on the host network).
+  # Already running FlareSolverr or Byparr (e.g. for Prowlarr)? Skip the profile and point
+  # FLARESOLVERR_URL at that one instead.
   flaresolverr:
+    profiles: ["solver"]
     image: ghcr.io/flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
+    container_name: plexboxd-flaresolverr
     restart: unless-stopped
     ports:
       - "127.0.0.1:8191:8191"
