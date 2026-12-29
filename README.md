@@ -100,13 +100,15 @@ That's enough for web mode. The other variables in `.env.example` are optional (
 **3. Start it**
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
+
+This pulls the prebuilt image (amd64 and arm64). To build it from the source you cloned instead, add `--build`.
 
 Already running FlareSolverr or Byparr for something else (Prowlarr, Jackett...)? Point `FLARESOLVERR_URL` at it and you're done. Otherwise let the compose file start one for you:
 
 ```bash
-docker compose --profile solver up -d --build
+docker compose --profile solver up -d
 ```
 
 That adds a `plexboxd-flaresolverr` container (a headless browser; first pull is a few hundred MB) on `127.0.0.1:8191`, which is what `.env.example` points at. Plexboxd runs on the host network, so it reaches it there.
@@ -122,7 +124,8 @@ That adds a `plexboxd-flaresolverr` container (a headless browser; first pull is
 
 ```bash
 git pull
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
 Your settings and sign-ins live in `./data` and are kept across updates.
@@ -338,7 +341,7 @@ In the <code>./data</code> folder next to your compose file: settings, sync hist
 - [x] Rewatch detection, duplicate protection, preview mode, dashboard
 - [x] Web mode: no Letterboxd API needed, with a pluggable Cloudflare solver
 - [x] Reviews written on Plex are logged too, even for films you never played on Plex
-- [ ] Prebuilt Docker image on GitHub Container Registry
+- [x] Prebuilt Docker image on GitHub Container Registry
 - [ ] Multiple Plex users, each with their own Letterboxd account
 - [ ] Optional push notification when an entry is logged
 

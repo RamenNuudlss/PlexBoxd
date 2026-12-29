@@ -1,7 +1,8 @@
 services:
   plexboxd:
+    # Prebuilt image. To build from this folder instead: docker compose up -d --build
+    image: ghcr.io/ramennuudlss/plexboxd:latest
     build: .
-    image: plexboxd:latest
     container_name: plexboxd
     restart: unless-stopped
     # Uses the host's network: the dashboard is on port 8977 and Plexboxd can reach a Plex
@@ -14,7 +15,7 @@ services:
       - ./data:/data
 
   # Optional Cloudflare solver for web mode, for people who don't already run one.
-  # Only started with:  docker compose --profile solver up -d --build
+  # Only started with:  docker compose --profile solver up -d
   # Then set FLARESOLVERR_URL=http://127.0.0.1:8191 in .env (Plexboxd is on the host network).
   # Already running FlareSolverr or Byparr (e.g. for Prowlarr)? Skip the profile and point
   # FLARESOLVERR_URL at that one instead.
