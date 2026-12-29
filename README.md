@@ -22,6 +22,11 @@
   <a href="#faq">FAQ</a>
 </p>
 
+<p align="center">
+  <img src="assets/dashboard.webp" width="100%" alt="The Plexboxd dashboard: recent movies with watch date, star rating, review and whether each one is logged to Letterboxd">
+  <br><sub>The dashboard, shown with sample data</sub>
+</p>
+
 ---
 
 > [!IMPORTANT]
